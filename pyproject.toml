@@ -22,7 +22,6 @@ dynamic = [
 dependencies = [
     "lightning>=2.6.6",
     "mlflow-skinny>=3.18.0",
-    "databricks-sdk>=0.166.0",
 ]
 
 #[project.optional-dependencies]
@@ -43,9 +42,6 @@ default-groups = "all"
 # ]
 
 [dependency-groups]
-dbx = [
-    "mlflow>=3.18.0",
-]
 dev = [
     "ruff>=0.17.6",
     "ty>=1.2.0",

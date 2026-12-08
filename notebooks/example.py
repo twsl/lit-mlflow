@@ -1,7 +1,7 @@
 import argparse
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--experiment-name", default="/Shared/lit-mlflow")
+parser.add_argument("--experiment-name", default="lightning_logs")
 arguments, _ = parser.parse_known_args()
 experiment_name = arguments.experiment_name or "lightning_logs"
 
@@ -125,8 +125,9 @@ from lightning.pytorch.callbacks import DeviceStatsMonitor
 
 # COMMAND ----------
 from lightning.pytorch.callbacks.progress import ProgressBar, RichProgressBar, TQDMProgressBar
+from lightning.pytorch.loggers import MLFlowLogger
 
-from lit_mlflow import DbxMLFlowLogger, MlFlowAutoCallback
+from lit_mlflow import MlFlowAutoCallback
 
 # COMMAND ----------
 dm = RandomDataModule()
@@ -142,7 +143,7 @@ trainer = L.Trainer(
     max_epochs=50,
     log_every_n_steps=100,
     enable_model_summary=False,
-    logger=DbxMLFlowLogger(experiment_name=arguments.experiment_name),
+    logger=MLFlowLogger(experiment_name=arguments.experiment_name),
     callbacks=[ProgressBar(), MlFlowAutoCallback(), DeviceStatsMonitor()],
 )
 

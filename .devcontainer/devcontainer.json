@@ -43,7 +43,7 @@
     // Use 'forwardPorts' to make a list of ports inside the container available locally.
     // "forwardPorts": [],
     // Use 'postCreateCommand' to run commands after the container is created.
-    "postCreateCommand": "uv sync --all-groups --all-extras && sh ./scripts/llm.sh && sh ./scripts/dbx.sh",
+    "postCreateCommand": "uv sync --all-groups --all-extras && sh ./scripts/llm.sh",
     "postStartCommand": "uv tool install prek && prek install",
     // Configure tool-specific properties.
     "customizations": {
@@ -138,8 +138,6 @@
                 "ms-azuretools.vscode-docker",
                 "docker.docker",
                 "uctakeoff.vscode-counter",
-                "databricks.databricks",
-                "paiqo.databricks-vscode",
                 "redhat.vscode-yaml",
                 "sebastienfi.dead-code-finder"
             ]

@@ -5,7 +5,7 @@ from lightning.pytorch.loggers import MLFlowLogger
 import pytest
 import torch
 
-from lit_mlflow import DbxMLFlowLogger, MlFlowAutoCallback
+from lit_mlflow import MlFlowAutoCallback
 from lit_mlflow.__about__ import __version__
 
 
@@ -24,7 +24,7 @@ def test_callback_instantiation(verbose: bool, patch_device_monitor: bool) -> No
 
 
 def test_logger_instantiation() -> None:
-    logger = DbxMLFlowLogger(
+    logger = MLFlowLogger(
         experiment_name="unit-test",
         run_name="unit-run",
         tracking_uri="http://127.0.0.1:5000",

@@ -27,9 +27,6 @@ from mlflow.types import Schema, TensorSpec
 from torch import Tensor
 from torch.optim import Optimizer
 
-from lit_mlflow.logger import DbxMLFlowLogger
-from lit_mlflow.utils.dbx import get_databricks_tags
-
 
 class MlFlowAutoCallback(Callback):
     def __init__(
@@ -49,9 +46,9 @@ class MlFlowAutoCallback(Callback):
         """
         if serialization_format not in ("pickle", "pt2"):
             raise ValueError("serialization_format must be 'pickle' or 'pt2'.")
-        self.supported_loggers = (MLFlowLogger, DbxMLFlowLogger)
+        self.supported_loggers = (MLFlowLogger,)
         self.verbose = verbose
-        self.logger: MLFlowLogger | DbxMLFlowLogger | None = None
+        self.logger: MLFlowLogger | None = None
         self.autologging_disabled = False
         self.patch_device_monitor = patch_device_monitor
         self.serialization_format = serialization_format
@@ -69,7 +66,7 @@ class MlFlowAutoCallback(Callback):
             return self.logger.experiment
         return None
 
-    def _get_logger(self, loggers: list[Logger]) -> MLFlowLogger | DbxMLFlowLogger | None:
+    def _get_logger(self, loggers: list[Logger]) -> MLFlowLogger | None:
         """Select the first supported logger and warn about unsupported loggers.
 
         Args:
@@ -332,14 +329,6 @@ class MlFlowAutoCallback(Callback):
                 rank_zero_info(f"metrics: {run.data.metrics}")
                 rank_zero_info(f"tags: {tags}")
 
-    def _log_cluster_tags(self) -> None:
-        """Collect Databricks cluster tags and attach them to the selected run."""
-        tags = get_databricks_tags()
-
-        if self.logger and self.logger.run_id and self.client:
-            for tag, value in tags.items():
-                self.client.set_tag(self.logger.run_id, key=tag, value=value)
-
     def _log_dataset_info(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Log the training dataset and dataloader class names as an MLflow input.
 
@@ -433,8 +422,7 @@ class MlFlowAutoCallback(Callback):
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
         """Disable MLflow autologging, configure logging, and mark the run as running.
 
-        Setup also logs cluster and training dataset metadata and optionally patches
-        device statistics monitors.
+        Setup also logs training dataset metadata and optionally patches device statistics monitors.
 
         Args:
             trainer: Trainer providing loggers, callbacks, and data.
@@ -442,14 +430,13 @@ class MlFlowAutoCallback(Callback):
             stage: Lightning stage invoking setup; unused.
         """
         if not self.autologging_disabled:
-            rank_zero_info("Starting MLFlow Databricks logging!")
+            rank_zero_info("Starting MLflow logging!")
             rank_zero_info("Default auto logging disabled!")
             mlflow.autolog(disable=True)
             self.autologging_disabled = True
 
         if trainer.is_global_zero:
             self.logger = self._get_logger(trainer.loggers)
-            self._log_cluster_tags()
             self._log_dataset_info(trainer, pl_module)
 
         if self.patch_device_monitor:

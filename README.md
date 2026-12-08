@@ -17,12 +17,14 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 
-An improved Lightning mlflow logger. Works seamlessly with PyTorch Lightning on Databricks and offers more control compared to the `mlflow.pytorch.autolog` function.
+An [MLflow](https://mlflow.org) callback for the [Lightning Mlflow Logger](https://github.com/Lightning-AI/pytorch-lightning/blob/master/src/lightning/pytorch/loggers/mlflow.py) with explicit control over run metadata, artifacts, and model serialization to give you more control over what actually gets logged compared to `mlflow.autolog`.
 
 
 ## Features
 
-- Makes `MLflow` logging work with `lightning` and [Databricks](https://www.databricks.com/)
+- Logs Lightning training metadata, datasets, metrics, models, and artifacts to MLflow
+- Supports pickle and MLflow PT2 model serialization
+- Works with the standard Lightning `MLFlowLogger`
 
 
 ## Installation
@@ -39,13 +41,21 @@ uv add lit-mlflow
 
 
 ## How to use it
-Replace `mlflow.autolog()` with the `MlFlowAutoCallback`:
+Use `MlFlowAutoCallback` with Lightning's standard MLflow logger instead of `mlflow.autolog()`:
 
 ```python
-from lit_mlflow import MlFlowAutoCallback
 import lightning.pytorch as pl
+from lightning.pytorch.loggers import MLFlowLogger
 
-trainer = pl.Trainer(callbacks=[MlFlowAutoCallback()])
+from lit_mlflow import MlFlowAutoCallback
+
+trainer = pl.Trainer(
+    logger=MLFlowLogger(
+        experiment_name="lit-mlflow",
+        tracking_uri="http://127.0.0.1:5000",
+    ),
+    callbacks=[MlFlowAutoCallback()],
+)
 ```
 
 Models are saved with pickle by default. To export a model in MLflow's pickle-free `pt2` format:
@@ -71,15 +81,6 @@ uses the captured shapes, with a dynamic batch dimension where supported.
 For a single CPU input, MLflow includes the captured input example in the model artifacts. Multiple inputs and non-CPU
 inputs are used for export but do not produce an input example artifact or an MLflow PyFunc flavor.
 
-To support Databricks mlflow, use the `DbxMLFlowLogger` instead of the `MlFlowLogger`:
-
-```python
-from lit_mlflow import DbxMLFlowLogger
-import lightning.pytorch as pl
-
-trainer = pl.Trainer(logger=[DbxMLFlowLogger()])
-```
-
 ## Docs
 
 ```bash
@@ -87,7 +88,16 @@ uv run mkdocs build -f ./mkdocs.yml -d ./_build/
 ```
 
 
-## Run the example on Databricks
+## Run the example
+
+```bash
+uv run python notebooks/example.py
+```
+
+The example uses the standard Lightning `MLFlowLogger`. Set `--experiment-name` to choose another MLflow experiment.
+
+### Run on Databricks
+
 
 The Databricks Asset Bundle provides a serverless job (`example`) and a job-cluster job (`example_cluster`) for `notebooks/example.ipynb`. After configuring Databricks CLI authentication, validate and deploy the bundle, then run either job:
 
