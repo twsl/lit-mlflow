@@ -24,8 +24,10 @@ dependencies = [
     "mlflow-skinny>=3.18.0",
 ]
 
-#[project.optional-dependencies]
-#extra = []
+[project.optional-dependencies]
+full = [
+    "mlflow>=3.18.0",
+]
 
 [project.urls]
 homepage = "https://twsl.github.io/lit-mlflow/"
