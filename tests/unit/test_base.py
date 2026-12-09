@@ -7,6 +7,7 @@ import torch
 
 from lit_mlflow import MlFlowAutoCallback
 from lit_mlflow.__about__ import __version__
+from lit_mlflow.model_signature import ModelSignature
 
 
 def test_version() -> None:
@@ -36,6 +37,21 @@ def test_logger_instantiation() -> None:
     assert logger._tracking_uri == "http://127.0.0.1:5000"
     assert logger.tags == {"purpose": "test"}
     assert MlFlowAutoCallback()._get_logger([logger]) is logger
+
+
+def test_pt2_signature_round_trips_without_mlflow_signature() -> None:
+    callback = MlFlowAutoCallback(serialization_format="pt2")
+    callback._input_example = (torch.ones(2, 3),)
+
+    signature = callback._get_pt2_signature()
+
+    assert isinstance(signature, ModelSignature)
+    assert ModelSignature.from_dict(signature.to_dict()) == signature
+    assert signature.to_dict() == {
+        "inputs": '[{"type": "tensor", "tensor-spec": {"dtype": "float32", "shape": [-1, 3]}}]',
+        "outputs": None,
+        "params": None,
+    }
 
 
 def test_pt2_captures_detached_input_once(tmp_path: Path) -> None:

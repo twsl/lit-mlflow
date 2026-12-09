@@ -21,11 +21,12 @@ from mlflow.entities.dataset_input import DatasetInput
 from mlflow.entities.input_tag import InputTag
 from mlflow.entities.run import Run
 from mlflow.entities.run_status import RunStatus
-from mlflow.models import Model, ModelSignature
-from mlflow.pytorch import pickle_module as mlflow_pytorch_pickle_module
+from mlflow.models import Model
 from mlflow.types import Schema, TensorSpec
 from torch import Tensor
 from torch.optim import Optimizer
+
+from lit_mlflow.model_signature import ModelSignature
 
 
 class MlFlowAutoCallback(Callback):
@@ -211,7 +212,7 @@ class MlFlowAutoCallback(Callback):
                 run_id = str(self.logger.run_id)
                 self.client.log_artifacts(run_id, tmp_dir, artifact_path)
 
-    def _get_pt2_signature(self) -> ModelSignature | None:
+    def _get_pt2_signature(self) -> "ModelSignature | None":
         """Build a tensor signature from the captured PT2 input example.
 
         Returns:
@@ -243,6 +244,12 @@ class MlFlowAutoCallback(Callback):
             pl_module: Model to serialize.
         """
         if self.logger and self.logger.run_id and self.client:
+            try:
+                import mlflow.pytorch
+                from mlflow.pytorch import pickle_module as mlflow_pytorch_pickle_module
+            except ImportError as exc:
+                raise ModuleNotFoundError("Model export requires the 'full' extra: lit-mlflow[full].") from exc
+
             rank_zero_info("Saving the model and uploading to MLFlow!")
             with tempfile.TemporaryDirectory(prefix="test", suffix="test", dir=Path.cwd()) as tmp_dir:
                 local_path = Path(tmp_dir) / "model"
