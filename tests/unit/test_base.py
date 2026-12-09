@@ -40,7 +40,7 @@ def test_logger_instantiation() -> None:
 
 def test_pt2_captures_detached_input_once(tmp_path: Path) -> None:
     callback = MlFlowAutoCallback(serialization_format="pt2", input_example_fn=lambda batch: batch["features"])
-    callback.logger = MLFlowLogger(tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}")
+    callback.logger = MLFlowLogger(tracking_uri=(tmp_path / "mlruns").as_uri())
     trainer = pl.Trainer(logger=False, enable_checkpointing=False, enable_model_summary=False)
     model = pl.LightningModule()
     inputs = torch.tensor([[1.0], [2.0]], requires_grad=True)
@@ -62,7 +62,7 @@ def test_pt2_captures_detached_input_once(tmp_path: Path) -> None:
 
 def test_pt2_rejects_batch_without_tensor_inputs(tmp_path: Path) -> None:
     callback = MlFlowAutoCallback(serialization_format="pt2")
-    callback.logger = MLFlowLogger(tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}")
+    callback.logger = MLFlowLogger(tracking_uri=(tmp_path / "mlruns").as_uri())
     trainer = pl.Trainer(logger=False, enable_checkpointing=False, enable_model_summary=False)
 
     with pytest.raises(ValueError, match="input_example_fn"):

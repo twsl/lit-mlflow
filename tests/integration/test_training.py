@@ -54,7 +54,7 @@ def test_training_logs_to_mlflow(
     dataloader = DataLoader(TensorDataset(inputs, inputs * 2), batch_size=2)
     logger = MLFlowLogger(
         experiment_name="integration-test",
-        tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
         artifact_location=(tmp_path / "artifacts").as_uri(),
     )
     trainer = pl.Trainer(
@@ -155,7 +155,7 @@ def test_pt2_export_with_dict_batches_and_variable_batch_shapes(tmp_path: Path) 
     dataloader = DataLoader(TensorDataset(features, targets), batch_size=4, collate_fn=collate_dict_batch)
     logger = MLFlowLogger(
         experiment_name="dict-batch-test",
-        tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
         artifact_location=(tmp_path / "artifacts").as_uri(),
     )
     callback = MlFlowAutoCallback(
@@ -195,7 +195,7 @@ def test_pt2_export_with_multiple_inputs(tmp_path: Path) -> None:
     dataloader = DataLoader(TensorDataset(inputs, inputs + 1, inputs * 2), batch_size=2)
     logger = MLFlowLogger(
         experiment_name="multi-input-test",
-        tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
         artifact_location=(tmp_path / "artifacts").as_uri(),
     )
     callback = MlFlowAutoCallback(
