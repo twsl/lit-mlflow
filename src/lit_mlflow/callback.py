@@ -1,32 +1,31 @@
 from collections.abc import Callable
 import os
 from pathlib import Path
-import shutil
 import tempfile
 from typing import Any, Literal, cast
 
 from lightning.fabric.utilities.rank_zero import rank_zero_info, rank_zero_only, rank_zero_warn
 import lightning.pytorch as pl
+from lightning.pytorch.accelerators import CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
 from lightning.pytorch.callbacks import Callback, DeviceStatsMonitor, EarlyStopping
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import Logger, MLFlowLogger
 from lightning.pytorch.loggers.mlflow import _get_resolve_tags
-from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.model_summary.model_summary import ModelSummary
 from lightning.pytorch.utilities.types import STEP_OUTPUT
 import mlflow
-from mlflow import MlflowClient, MlflowException
+from mlflow import MlflowClient
 from mlflow.entities.dataset import Dataset
 from mlflow.entities.dataset_input import DatasetInput
 from mlflow.entities.input_tag import InputTag
 from mlflow.entities.run import Run
 from mlflow.entities.run_status import RunStatus
-from mlflow.models import Model
-from mlflow.types import Schema, TensorSpec
+import mlflow.pytorch
 from torch import Tensor
 from torch.optim import Optimizer
 
-from lit_mlflow.model_signature import ModelSignature
+from lit_mlflow.model_parameter_resolver import ModelParameterResolver
+from lit_mlflow.model_saver import ModelSaver
 
 
 class MlFlowAutoCallback(Callback):
@@ -36,6 +35,9 @@ class MlFlowAutoCallback(Callback):
         patch_device_monitor: bool = True,
         serialization_format: Literal["pickle", "pt2"] = "pickle",
         input_example_fn: Callable[[Any], Tensor | tuple[Tensor, ...] | list[Tensor]] | None = None,
+        log_dataset: bool = True,
+        log_model: bool = True,
+        log_model_signatures: bool = True,
     ) -> None:
         """Initialize callback state and supported MLflow logger types.
 
@@ -43,18 +45,26 @@ class MlFlowAutoCallback(Callback):
             verbose: Stored verbosity setting; it does not currently change behavior.
             patch_device_monitor: Whether to patch device statistics logging during setup.
             serialization_format: MLflow model serialization format.
-            input_example_fn: Select the model's positional tensor inputs from a training batch for PT2 export.
+            input_example_fn: Select the model's positional tensor inputs from a training batch.
+            log_dataset: Whether to log training dataset metadata during fitting.
+            log_model: Whether to serialize and upload the trained model.
+            log_model_signatures: Whether to infer and log a model signature from captured tensors.
         """
         if serialization_format not in ("pickle", "pt2"):
             raise ValueError("serialization_format must be 'pickle' or 'pt2'.")
+        if serialization_format == "pt2" and not log_model_signatures:
+            raise ValueError("PT2 serialization requires log_model_signatures=True.")
         self.supported_loggers = (MLFlowLogger,)
         self.verbose = verbose
         self.logger: MLFlowLogger | None = None
         self.autologging_disabled = False
         self.patch_device_monitor = patch_device_monitor
         self.serialization_format = serialization_format
-        self.input_example_fn = input_example_fn
-        self._input_example: tuple[Tensor, ...] | None = None
+        self.log_dataset = log_dataset
+        self.log_model = log_model
+        self.log_model_signatures = log_model_signatures
+        self._model_parameter_resolver = ModelParameterResolver(input_example_fn)
+        self._model_saver = ModelSaver(self._model_parameter_resolver)
 
     @property
     def client(self) -> MlflowClient | None:
@@ -137,6 +147,48 @@ class MlFlowAutoCallback(Callback):
         opt = self._get_optimizer(optimizer)
         return opt.defaults if hasattr(opt, "defaults") else {}
 
+    def _log_device_tags(self, trainer: "pl.Trainer") -> None:
+        """Log the selected accelerator and total device count as run tags.
+
+        Args:
+            trainer: Trainer providing the accelerator and device configuration.
+        """
+        if self._prevent_entry(trainer) or not self.logger or not self.logger.run_id or self.client is None:
+            return
+
+        accelerator_tags = (
+            (CPUAccelerator, "cpu", "numCpus"),
+            (CUDAAccelerator, "cuda", "numGpus"),
+            (MPSAccelerator, "mps", "numMpsDevices"),
+            (XLAAccelerator, "tpu", "numTpus"),
+        )
+        for accelerator_type, accelerator_name, count_tag in accelerator_tags:
+            if isinstance(trainer.accelerator, accelerator_type):
+                total_devices = int(trainer.num_devices) * int(trainer.num_nodes)
+                self.client.set_tag(run_id=str(self.logger.run_id), key="accelerator", value=accelerator_name)
+                self.client.set_tag(run_id=str(self.logger.run_id), key=count_tag, value=str(total_devices))
+                return
+
+    def _log_environment_tags(self, trainer: "pl.Trainer") -> None:
+        """Log the distributed execution topology as run tags.
+
+        Args:
+            trainer: Trainer providing strategy, node, device, and rank configuration.
+        """
+        if self._prevent_entry(trainer) or not self.logger or not self.logger.run_id or self.client is None:
+            return
+
+        run_id = str(self.logger.run_id)
+        tags = {
+            "environment.distributed": str(trainer.world_size > 1).lower(),
+            "environment.strategy": trainer.strategy.__class__.__name__,
+            "environment.num_nodes": str(trainer.num_nodes),
+            "environment.num_devices_per_node": str(trainer.num_devices),
+            "environment.world_size": str(trainer.world_size),
+        }
+        for key, value in tags.items():
+            self.client.set_tag(run_id=run_id, key=key, value=value)
+
     def _log_early_stop_params(self, early_stop_callback: EarlyStopping) -> None:
         """Log available early stopping configuration and stopped epoch as parameters.
 
@@ -153,7 +205,7 @@ class MlFlowAutoCallback(Callback):
         }
         self.logger.log_hyperparams(params)
 
-    def _log_early_stop_metrics(self, early_stop_callback: EarlyStopping) -> None:
+    def _log_early_stop_metrics(self, early_stop_callback: EarlyStopping, step: int | None = None) -> None:
         """Log early stopping results when training stopped early.
 
         The restored epoch metric is calculated from the stopped epoch and patience;
@@ -161,6 +213,7 @@ class MlFlowAutoCallback(Callback):
 
         Args:
             early_stop_callback: Callback providing the stopped epoch and metrics.
+            step: Final training step associated with the metrics.
         """
         if self.logger is None:
             return None
@@ -179,7 +232,7 @@ class MlFlowAutoCallback(Callback):
         if hasattr(early_stop_callback, "wait_count"):
             metrics["wait_count"] = early_stop_callback.wait_count
 
-        self.logger.log_metrics(metrics)
+        self.logger.log_metrics(metrics, step=step)
 
     def _resolve_early_stopping_callback(self, trainer: "pl.Trainer") -> EarlyStopping | None:
         """Find the first early stopping callback registered with the trainer.
@@ -204,124 +257,11 @@ class MlFlowAutoCallback(Callback):
             pl_module: Model to summarize.
         """
         summary = str(ModelSummary(pl_module, max_depth=-1))
-        artifact_path = "model_summary.txt"
         if self.logger and self.logger._run_id and self.client:
-            with tempfile.TemporaryDirectory(prefix="test", suffix="test", dir=Path.cwd()) as tmp_dir:
-                with Path.open(Path(f"{tmp_dir}/{artifact_path}"), "w") as tmp_file_summary:
-                    tmp_file_summary.write(summary)
-                run_id = str(self.logger.run_id)
-                self.client.log_artifacts(run_id, tmp_dir, artifact_path)
-
-    def _get_pt2_signature(self) -> "ModelSignature | None":
-        """Build a tensor signature from the captured PT2 input example.
-
-        Returns:
-            The model input signature, or None if no input example was captured.
-        """
-        if self._input_example is None:
-            return None
-
-        return ModelSignature(
-            inputs=Schema(
-                [
-                    TensorSpec(
-                        sample.numpy().dtype,
-                        (-1, *sample.shape[1:]) if sample.ndim else (),
-                        name=f"input_{index}" if len(self._input_example) > 1 else None,
-                    )
-                    for index, sample in enumerate(self._input_example)
-                ]
-            )
-        )
-
-    def _log_model(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        """Serialize and upload the model, then record its MLflow metadata.
-
-        A warning is emitted if recording the model metadata fails.
-
-        Args:
-            trainer: Trainer invoking the callback; unused.
-            pl_module: Model to serialize.
-        """
-        if self.logger and self.logger.run_id and self.client:
-            try:
-                import mlflow.pytorch
-                from mlflow.pytorch import pickle_module as mlflow_pytorch_pickle_module
-            except ImportError as exc:
-                raise ModuleNotFoundError("Model export requires the 'full' extra: lit-mlflow[full].") from exc
-
-            rank_zero_info("Saving the model and uploading to MLFlow!")
-            with tempfile.TemporaryDirectory(prefix="test", suffix="test", dir=Path.cwd()) as tmp_dir:
-                local_path = Path(tmp_dir) / "model"
-                artifact_path = "model"
-                mlflow_model = Model(artifact_path=artifact_path, run_id=self.logger.run_id)
-                serialization_format = self.serialization_format
-                if serialization_format == "pt2" and self._input_example is None:
-                    rank_zero_warn("PT2 export requires a captured tensor input; falling back to pickle.")
-                    serialization_format = "pickle"
-                training_modes = []
-                try:
-                    signature = self._get_pt2_signature() if serialization_format == "pt2" else None
-                    input_example = None
-                    if signature is not None and self._input_example is not None:
-                        if len(self._input_example) == 1 and pl_module.device.type == "cpu":
-                            input_example = self._input_example[0].numpy()
-                        else:
-                            input_example = tuple(sample.to(pl_module.device) for sample in self._input_example)
-                        training_modes = [(module, module.training) for module in pl_module.modules()]
-                        pl_module.eval()
-                    mlflow.pytorch.save_model(
-                        pytorch_model=pl_module,
-                        path=local_path,
-                        conda_env=None,
-                        mlflow_model=mlflow_model,
-                        code_paths=None,
-                        pickle_module=mlflow_pytorch_pickle_module,
-                        serialization_format=self.serialization_format,
-                        signature=signature,
-                        input_example=input_example,
-                        extra_files=None,
-                        pip_requirements=None,
-                        extra_pip_requirements=None,
-                    )
-                except Exception as exc:
-                    if serialization_format != "pt2":
-                        raise
-                    rank_zero_warn(f"PT2 model export failed; falling back to pickle. Reason: {exc}")
-                    shutil.rmtree(local_path, ignore_errors=True)
-                    serialization_format = "pickle"
-                    mlflow_model = Model(artifact_path=artifact_path, run_id=self.logger.run_id)
-                    mlflow.pytorch.save_model(
-                        pytorch_model=pl_module,
-                        path=local_path,
-                        conda_env=None,
-                        mlflow_model=mlflow_model,
-                        code_paths=None,
-                        pickle_module=mlflow_pytorch_pickle_module,
-                        serialization_format=serialization_format,
-                        signature=None,
-                        input_example=None,
-                        extra_files=None,
-                        pip_requirements=None,
-                        extra_pip_requirements=None,
-                    )
-                finally:
-                    for module, training in training_modes:
-                        module.training = training
-                self.client.log_artifacts(
-                    run_id=self.logger.run_id,
-                    local_dir=tmp_dir,
-                    artifact_path=artifact_path,
-                )
-                try:
-                    self.client._record_logged_model(run_id=self.logger.run_id, mlflow_model=mlflow_model)
-                except MlflowException:
-                    rank_zero_warn(
-                        f"Logging model metadata to the tracking server {self.logger._tracking_uri} has failed"
-                    )
-
-            # info = mlflow_model.get_model_info()
-            return None
+            with tempfile.TemporaryDirectory(prefix="test", dir=Path.cwd()) as tmp_dir:
+                summary_path = Path(tmp_dir) / "model_summary.txt"
+                summary_path.write_text(summary, encoding="utf-8")
+                self.client.log_artifact(str(self.logger.run_id), str(summary_path))
 
     def _print_auto_logged_info(self) -> None:
         """Print the run ID, model artifacts, parameters, metrics, and non-MLflow tags."""
@@ -343,23 +283,40 @@ class MlFlowAutoCallback(Callback):
             trainer: Trainer providing the data module and training dataloader.
             pl_module: Model passed by the callback hook; unused.
         """
-        if hasattr(trainer, "datamodule") and trainer.datamodule:
-            dm = trainer.datamodule.train_dataloader()  # ty: ignore[missing-attribute]
-            dataset = dm.dataset
-            if self.logger and self.logger.run_id and self.client:
-                meta_ds = Dataset(
-                    name=dataset.__class__.__name__,
-                    digest="",
-                    source=dm.__class__.__name__,
-                    source_type="",
+        if self._prevent_entry(trainer) or not self.logger or not self.logger.run_id or self.client is None:
+            return
+
+        try:
+            datamodule = getattr(trainer, "datamodule", None)
+            if datamodule is not None:
+                dataloader = datamodule.train_dataloader()
+            else:
+                dataloader = getattr(trainer, "train_dataloader", None)
+                if callable(dataloader):
+                    dataloader = dataloader()
+            if dataloader is None:
+                rank_zero_warn("Could not log dataset information. Reason: training dataloader is unavailable")
+                return
+            dataset = getattr(dataloader, "dataset", None)
+            if dataset is None:
+                rank_zero_warn(
+                    f"Could not log dataset information. Reason: {type(dataloader).__name__} does not expose a dataset"
                 )
-                ds_input = DatasetInput(
-                    dataset=meta_ds,
-                    tags=[
-                        InputTag("class", dataset.__class__.__name__),
-                    ],
-                )
-                self.client.log_inputs(run_id=self.logger.run_id, datasets=[ds_input])
+                return
+
+            meta_ds = Dataset(
+                name=dataset.__class__.__name__,
+                digest="",
+                source=dataloader.__class__.__name__,
+                source_type="",
+            )
+            ds_input = DatasetInput(
+                dataset=meta_ds,
+                tags=[InputTag("class", dataset.__class__.__name__)],
+            )
+            self.client.log_inputs(run_id=self.logger.run_id, datasets=[ds_input])
+        except Exception as exc:
+            rank_zero_warn(f"Could not log dataset information. Reason: {exc}")
 
     def _patch_device_stats_monitor(self, trainer: "pl.Trainer") -> None:
         """Patch device monitors to log statistics under system-prefixed metric keys.
@@ -410,7 +367,7 @@ class MlFlowAutoCallback(Callback):
             for logger in trainer.loggers:
                 separator = logger.group_separator
                 prefixed_device_stats = _patched_prefix_metric_keys(device_stats, f"system/{key}", separator)
-                logger.log_metrics(prefixed_device_stats, step=trainer.fit_loop.epoch_loop._batches_that_stepped)
+                logger.log_metrics(prefixed_device_stats, step=trainer.global_step)
 
         patched = False
         if hasattr(trainer, "callbacks"):
@@ -427,24 +384,24 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
-        """Disable MLflow autologging, configure logging, and mark the run as running.
+        """Disable PyTorch autologging, configure logging, and mark the run as running.
 
-        Setup also logs training dataset metadata and optionally patches device statistics monitors.
+        Setup optionally patches device statistics monitors.
 
         Args:
-            trainer: Trainer providing loggers, callbacks, and data.
-            pl_module: Model passed to dataset metadata logging.
+            trainer: Trainer providing loggers and callbacks.
+            pl_module: Model passed to the callback hook; unused.
             stage: Lightning stage invoking setup; unused.
         """
         if not self.autologging_disabled:
             rank_zero_info("Starting MLflow logging!")
-            rank_zero_info("Default auto logging disabled!")
-            mlflow.autolog(disable=True)
+            rank_zero_info("PyTorch auto logging disabled!")
+            mlflow.pytorch.autolog(disable=True)
             self.autologging_disabled = True
 
         if trainer.is_global_zero:
+            self.logger = None
             self.logger = self._get_logger(trainer.loggers)
-            self._log_dataset_info(trainer, pl_module)
 
         if self.patch_device_monitor:
             self._patch_device_stats_monitor(trainer)
@@ -454,30 +411,28 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def teardown(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
-        """Mark the run finished and terminate it when the fitting stage ends.
+        """Leave run finalization to Lightning's configured logger.
 
         Args:
-            trainer: Trainer whose global rank is checked.
-            pl_module: Model passed by the callback hook; unused.
-            stage: Lightning stage that has ended.
+            trainer: Trainer invoking the hook; unused.
+            pl_module: Model passed to the callback; unused.
+            stage: Lightning stage that has ended; unused.
         """
-        if self._prevent_entry(trainer):
-            return None
-
-        if self.logger and self.logger.run_id and self.client:
-            self.client.update_run(run_id=self.logger.run_id, status=RunStatus.to_string(RunStatus.FINISHED))
-
-            if stage == TrainerFn.FITTING:
-                self.client.set_terminated(run_id=self.logger.run_id, status=RunStatus.to_string(RunStatus.FINISHED))
 
     def on_fit_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        """Do nothing when fitting begins.
+        """Reset captured inputs and use a Lightning example input when available.
 
         Args:
             trainer: Trainer invoking the hook.
             pl_module: Model being fitted.
         """
-        self._input_example = None
+        self._model_parameter_resolver.reset()
+        if (
+            self.log_model
+            and (self.log_model_signatures or self.serialization_format == "pt2")
+            and not self._prevent_entry(trainer)
+        ):
+            self._model_parameter_resolver.capture_model_example(pl_module)
 
     def on_fit_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Do nothing when fitting ends.
@@ -514,15 +469,13 @@ class MlFlowAutoCallback(Callback):
             batch: Current training batch.
             batch_idx: Index of the batch.
         """
-        if self.serialization_format == "pt2" and self._input_example is None and not self._prevent_entry(trainer):
-            if self.input_example_fn is not None:
-                sample = self.input_example_fn(batch)
-            else:
-                sample = batch[0] if isinstance(batch, (tuple, list)) and batch else batch
-            samples = (sample,) if isinstance(sample, Tensor) else sample
-            if not isinstance(samples, (tuple, list)) or not samples or not all(isinstance(x, Tensor) for x in samples):
-                raise ValueError("PT2 model saving requires tensor inputs; use input_example_fn to select them.")
-            self._input_example = tuple(sample.detach().cpu().clone() for sample in samples)
+        if (
+            self.log_model
+            and (self.log_model_signatures or self.serialization_format == "pt2")
+            and self._model_parameter_resolver.input_example is None
+            and not self._prevent_entry(trainer)
+        ):
+            self._model_parameter_resolver.capture_batch(pl_module, batch)
 
     def on_train_batch_end(
         self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", outputs: STEP_OUTPUT, batch: Any, batch_idx: int
@@ -549,15 +502,12 @@ class MlFlowAutoCallback(Callback):
         """
 
     def on_train_epoch_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        """Log callback metrics as floats using the current epoch as the step.
+        """Leave metric logging to Lightning's configured loggers.
 
         Args:
-            trainer: Trainer providing the callback metrics.
-            pl_module: Model providing the current epoch.
+            trainer: Trainer invoking the hook; unused.
+            pl_module: Model being trained; unused.
         """
-        if self.logger:
-            metrics = {str(key): float(value) for key, value in trainer.callback_metrics.items()}
-            self.logger.log_metrics(metrics, pl_module.current_epoch)
 
     def on_validation_epoch_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
         """Do nothing when a validation epoch begins.
@@ -736,6 +686,10 @@ class MlFlowAutoCallback(Callback):
             run_id = str(self.logger.run_id)
 
             self.client.set_tag(run_id=run_id, key="Mode", value="training")
+            self._log_device_tags(trainer)
+            self._log_environment_tags(trainer)
+            if self.log_dataset:
+                self._log_dataset_info(trainer, pl_module)
 
             self.client.log_param(run_id=run_id, key="epochs", value=trainer.max_epochs)
 
@@ -768,14 +722,21 @@ class MlFlowAutoCallback(Callback):
 
         callback = self._resolve_early_stopping_callback(trainer)
         if callback:
-            self._log_early_stop_metrics(callback)
+            self._log_early_stop_metrics(callback, step=trainer.global_step)
 
         self._log_model_summary(trainer, pl_module)
 
         try:
-            self._log_model(trainer, pl_module)
+            if self.log_model and self.logger and self.logger.run_id and self.client:
+                self._model_saver.save(
+                    logger=self.logger,
+                    client=self.client,
+                    pl_module=pl_module,
+                    serialization_format=self.serialization_format,
+                    log_model_signatures=self.log_model_signatures,
+                )
         finally:
-            self._input_example = None
+            self._model_parameter_resolver.input_example = None
 
     @rank_zero_only
     def on_validation_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
@@ -839,15 +800,11 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def on_exception(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", exception: BaseException) -> None:
-        """Mark the MLflow run as failed when trainer execution raises an exception.
+        """Clear temporary model state and leave failure finalization to the logger.
 
         Args:
-            trainer: Trainer whose global rank is checked.
-            pl_module: Model passed by the callback hook; unused.
+            trainer: Trainer invoking the hook; unused.
+            pl_module: Model passed to the callback; unused.
             exception: Exception that interrupted execution; unused.
         """
-        self._input_example = None
-        if self._prevent_entry(trainer):
-            return
-        if self.logger and self.logger.run_id and self.client:
-            self.client.set_terminated(run_id=self.logger.run_id, status=RunStatus.to_string(RunStatus.FAILED))
+        self._model_parameter_resolver.input_example = None
