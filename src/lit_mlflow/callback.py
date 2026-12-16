@@ -384,7 +384,7 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
-        """Disable PyTorch autologging, configure logging, and mark the run as running.
+        """Disable MLflow PyTorch autologging, configure logging, and mark the run as running.
 
         Setup optionally patches device statistics monitors.
 
@@ -395,7 +395,7 @@ class MlFlowAutoCallback(Callback):
         """
         if not self.autologging_disabled:
             rank_zero_info("Starting MLflow logging!")
-            rank_zero_info("PyTorch auto logging disabled!")
+            rank_zero_info("MLflow PyTorch auto logging disabled!")
             mlflow.pytorch.autolog(disable=True)
             self.autologging_disabled = True
 
