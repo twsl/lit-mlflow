@@ -800,11 +800,16 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def on_exception(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", exception: BaseException) -> None:
-        """Clear temporary model state and leave failure finalization to the logger.
+        """Mark the MLflow run as failed when trainer execution raises an exception.
 
         Args:
-            trainer: Trainer invoking the hook; unused.
+            trainer: Trainer whose global rank is checked.
             pl_module: Model passed to the callback; unused.
             exception: Exception that interrupted execution; unused.
         """
         self._model_parameter_resolver.input_example = None
+        if self._prevent_entry(trainer):
+            return
+        if self.logger and self.logger.run_id and self.client:
+            status = RunStatus.to_string(RunStatus.FAILED)
+            self.client.set_terminated(run_id=self.logger.run_id, status=status)
