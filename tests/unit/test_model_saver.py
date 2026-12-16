@@ -4,7 +4,8 @@ from typing import cast
 
 import lightning.pytorch as pl
 from lightning.pytorch.loggers import MLFlowLogger
-from mlflow import MlflowClient
+from mlflow import MlflowClient, MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 import pytest
 from pytest_mock import MockerFixture
 import torch
@@ -69,10 +70,12 @@ def test_save_exports_pt2_and_restores_training_modes(mocker: MockerFixture, sav
     model.get_submodule("layer").eval()
     logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-123", _tracking_uri="file:///tmp/mlruns"))
     client_mock = mocker.Mock()
+    client_mock.get_run.return_value.info.experiment_id = "experiment-123"
+    client_mock.create_logged_model.return_value.model_id = "model-123"
     client = cast(MlflowClient, client_mock)
     save_model = mocker.patch("mlflow.pytorch.save_model")
 
-    saver.save(logger, client, model, "pt2")
+    model_id = saver.save(logger, client, model, "pt2", step=7)
 
     call = save_model.call_args.kwargs
     assert call["serialization_format"] == "pt2"
@@ -80,8 +83,49 @@ def test_save_exports_pt2_and_restores_training_modes(mocker: MockerFixture, sav
     assert call["input_example"].shape == (3, 2)
     assert model.training
     assert not model.get_submodule("layer").training
+    assert model_id == "model-123"
     client_mock.log_artifacts.assert_called_once()
-    client_mock._record_logged_model.assert_called_once()
+    client_mock.create_logged_model.assert_called_once_with(
+        experiment_id="experiment-123",
+        name="model",
+        source_run_id="run-123",
+    )
+    client_mock.log_model_artifacts.assert_called_once_with(model_id="model-123", local_dir=mocker.ANY)
+    client_mock.log_outputs.assert_called_once()
+    assert client_mock.log_outputs.call_args.kwargs["models"][0].step == 7
+    client_mock.finalize_logged_model.assert_called_once_with(model_id="model-123", status="READY")
+
+
+def test_save_registers_new_model_version(mocker: MockerFixture, saver_model: pl.LightningModule) -> None:
+    saver = ModelSaver(ModelParameterResolver())
+    logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-321", _tracking_uri="file:///tmp/mlruns"))
+    client_mock = mocker.Mock()
+    client_mock.get_run.return_value.info.experiment_id = "experiment-321"
+    client_mock.create_logged_model.return_value.model_id = "model-321"
+    client_mock.get_registered_model.side_effect = MlflowException(
+        "Registered model not found",
+        error_code=RESOURCE_DOES_NOT_EXIST,
+    )
+    mocker.patch("mlflow.pytorch.save_model")
+
+    model_id = saver.save(
+        logger,
+        cast(MlflowClient, client_mock),
+        saver_model,
+        "pickle",
+        log_model_signatures=False,
+        registered_model_name="forecasting-model",
+        step=11,
+    )
+
+    assert model_id == "model-321"
+    client_mock.create_registered_model.assert_called_once_with("forecasting-model")
+    client_mock.create_model_version.assert_called_once_with(
+        name="forecasting-model",
+        source="models:/model-321",
+        run_id="run-321",
+        model_id="model-321",
+    )
 
 
 def test_save_falls_back_to_pickle_after_pt2_export_failure(

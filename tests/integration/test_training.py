@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Literal
 
 import lightning.pytorch as pl
-from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import MLFlowLogger
 import mlflow.pytorch
 import pytest
@@ -155,6 +155,160 @@ def test_training_logs_to_mlflow_container(
     torch.testing.assert_close(loaded_model(inputs[:3]), fake_model(inputs[:3]))
 
 
+def test_rejects_pre_enabled_mlflow_pytorch_autolog(
+    tmp_path: Path,
+    fake_model: pl.LightningModule,
+) -> None:
+    inputs = torch.tensor([[0.0], [1.0]])
+    tracking_uri = (tmp_path / "mlruns").as_uri()
+    previous_tracking_uri = mlflow.get_tracking_uri()
+    mlflow.set_tracking_uri(tracking_uri)
+    logger = MLFlowLogger(
+        experiment_name="autolog-collision-test",
+        tracking_uri=tracking_uri,
+        artifact_location=(tmp_path / "artifacts").as_uri(),
+    )
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        devices=1,
+        max_epochs=1,
+        logger=logger,
+        callbacks=[MlFlowAutoCallback(patch_device_monitor=False)],
+        default_root_dir=tmp_path,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=False,
+    )
+
+    mlflow.pytorch.autolog()
+    try:
+        with pytest.raises(RuntimeError, match="cannot be combined with mlflow.pytorch.autolog"):
+            trainer.fit(fake_model, train_dataloaders=DataLoader(TensorDataset(inputs, inputs * 2)))
+    finally:
+        mlflow.pytorch.autolog(disable=True)
+        mlflow.set_tracking_uri(previous_tracking_uri)
+
+
+def test_fit_validation_preserves_mode_and_logger_metric_history(
+    tmp_path: Path,
+    validation_metrics_model: pl.LightningModule,
+) -> None:
+    inputs = torch.tensor([[0.0], [1.0], [2.0], [3.0]])
+    dataloader = DataLoader(TensorDataset(inputs, inputs * 2), batch_size=2)
+    logger = MLFlowLogger(
+        experiment_name="validation-mode-test",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
+        artifact_location=(tmp_path / "artifacts").as_uri(),
+    )
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        devices=1,
+        max_epochs=1,
+        logger=logger,
+        callbacks=[MlFlowAutoCallback(patch_device_monitor=False, log_model=False)],
+        default_root_dir=tmp_path,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=False,
+        log_every_n_steps=1,
+    )
+
+    trainer.fit(
+        validation_metrics_model,
+        train_dataloaders=dataloader,
+        val_dataloaders=dataloader,
+    )
+
+    run = logger.experiment.get_run(logger.run_id)
+    assert run.data.tags["Mode"] == "training"
+    assert "unlogged_loss" not in run.data.metrics
+    assert len(logger.experiment.get_metric_history(logger.run_id, "train_step_loss")) == 2
+    assert len(logger.experiment.get_metric_history(logger.run_id, "train_loss")) == 1
+    assert len(logger.experiment.get_metric_history(logger.run_id, "val_loss")) == 1
+
+
+def test_early_stopping_metrics_reference_exported_model(
+    tmp_path: Path,
+    early_stopping_model: pl.LightningModule,
+) -> None:
+    inputs = torch.tensor([[0.0], [1.0]])
+    logger = MLFlowLogger(
+        experiment_name="early-stopping-model-test",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
+        artifact_location=(tmp_path / "artifacts").as_uri(),
+    )
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        devices=1,
+        max_epochs=3,
+        logger=logger,
+        callbacks=[
+            EarlyStopping(monitor="val_loss", patience=0),
+            MlFlowAutoCallback(patch_device_monitor=False),
+        ],
+        default_root_dir=tmp_path,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=False,
+        log_every_n_steps=1,
+    )
+    dataloader = DataLoader(TensorDataset(inputs, inputs * 2))
+
+    trainer.fit(
+        early_stopping_model,
+        train_dataloaders=dataloader,
+        val_dataloaders=dataloader,
+    )
+
+    run = logger.experiment.get_run(logger.run_id)
+    assert run.outputs is not None
+    assert len(run.outputs.model_outputs) == 1
+    model_id = run.outputs.model_outputs[0].model_id
+    logged_model = logger.experiment.get_logged_model(model_id)
+    assert logged_model.metrics is not None
+    metrics_by_name = {metric.key: metric for metric in logged_model.metrics}
+    assert metrics_by_name.keys() >= {"stopped_epoch", "restored_epoch", "best_score", "wait_count"}
+    assert all(metric.model_id == model_id for metric in metrics_by_name.values())
+
+
+def test_registers_model_version_from_callback(
+    tmp_path: Path,
+    fake_model: pl.LightningModule,
+) -> None:
+    inputs = torch.tensor([[0.0], [1.0]])
+    logger = MLFlowLogger(
+        experiment_name="registered-model-test",
+        tracking_uri=(tmp_path / "mlruns").as_uri(),
+        artifact_location=(tmp_path / "artifacts").as_uri(),
+    )
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        devices=1,
+        max_epochs=1,
+        logger=logger,
+        callbacks=[
+            MlFlowAutoCallback(
+                patch_device_monitor=False,
+                registered_model_name="forecasting-model",
+            )
+        ],
+        default_root_dir=tmp_path,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=False,
+    )
+
+    trainer.fit(fake_model, train_dataloaders=DataLoader(TensorDataset(inputs, inputs * 2)))
+
+    model_version = logger.experiment.get_model_version("forecasting-model", "1")
+    assert model_version.run_id == logger.run_id
+    assert model_version.status == "READY"
+    loaded_model = mlflow.pytorch.load_model("models:/forecasting-model/1")
+    fake_model.eval()
+    loaded_model.eval()
+    torch.testing.assert_close(loaded_model(inputs), fake_model(inputs))
+
+
 def collate_dict_batch(batch: list[tuple[Tensor, Tensor]]) -> dict[str, Tensor]:
     return {
         "features": torch.stack([item[0] for item in batch]),
@@ -244,23 +398,36 @@ def test_pt2_export_with_multiple_inputs(
     assert callback._model_parameter_resolver.input_example is None
 
 
-def test_lightning_logger_logs_checkpoints(
+@pytest.mark.parametrize(
+    ("logger_log_model", "callback_log_model", "expected_model", "expected_checkpoint"),
+    [
+        pytest.param(False, True, True, False, id="callback-model-only"),
+        pytest.param(True, False, False, True, id="logger-checkpoint-only"),
+        pytest.param(True, True, True, True, id="model-and-checkpoint"),
+        pytest.param(False, False, False, False, id="no-model-artifacts"),
+    ],
+)
+def test_logger_owns_checkpoint_artifacts_and_callback_owns_model_artifacts(
     tmp_path: Path,
     fake_model: pl.LightningModule,
+    logger_log_model: bool,
+    callback_log_model: bool,
+    expected_model: bool,
+    expected_checkpoint: bool,
 ) -> None:
     inputs = torch.tensor([[0.0], [1.0]])
     logger = MLFlowLogger(
         experiment_name="checkpoint-test",
         tracking_uri=(tmp_path / "mlruns").as_uri(),
         artifact_location=(tmp_path / "artifacts").as_uri(),
-        log_model=True,
+        log_model=logger_log_model,
     )
     trainer = pl.Trainer(
         accelerator="cpu",
         devices=1,
         max_epochs=1,
         logger=logger,
-        callbacks=[MlFlowAutoCallback(patch_device_monitor=False, log_model=False)],
+        callbacks=[MlFlowAutoCallback(patch_device_monitor=False, log_model=callback_log_model)],
         default_root_dir=tmp_path,
         enable_model_summary=False,
         enable_progress_bar=False,
@@ -268,12 +435,15 @@ def test_lightning_logger_logs_checkpoints(
 
     trainer.fit(fake_model, train_dataloaders=DataLoader(TensorDataset(inputs, inputs * 2)))
 
+    run_artifacts = logger.experiment.list_artifacts(logger.run_id)
+    assert ("model" in {artifact.path for artifact in run_artifacts}) is expected_model
+
     checkpoint = trainer.checkpoint_callback
     assert isinstance(checkpoint, ModelCheckpoint)
     assert checkpoint.best_model_path
-    artifact_path = Path(checkpoint.best_model_path).stem
-    artifacts = logger.experiment.list_artifacts(logger.run_id, artifact_path)
-    assert any(item.path.endswith(".ckpt") for item in artifacts)
+    checkpoint_artifact_path = Path(checkpoint.best_model_path).stem
+    checkpoint_artifacts = logger.experiment.list_artifacts(logger.run_id, checkpoint_artifact_path)
+    assert any(artifact.path.endswith(".ckpt") for artifact in checkpoint_artifacts) is expected_checkpoint
 
 
 def test_failed_training_marks_run_failed(
@@ -286,7 +456,7 @@ def test_failed_training_marks_run_failed(
         tracking_uri=(tmp_path / "mlruns").as_uri(),
         artifact_location=(tmp_path / "artifacts").as_uri(),
     )
-    callback = MlFlowAutoCallback(patch_device_monitor=False, log_model=False)
+    callback = MlFlowAutoCallback(patch_device_monitor=False)
     trainer = pl.Trainer(
         accelerator="cpu",
         devices=1,
@@ -302,5 +472,7 @@ def test_failed_training_marks_run_failed(
     with pytest.raises(RuntimeError, match="simulated training failure"):
         trainer.fit(failing_model, train_dataloaders=DataLoader(TensorDataset(inputs, inputs)))
 
-    assert logger.experiment.get_run(logger.run_id).info.status == "FAILED"
+    run = logger.experiment.get_run(logger.run_id)
+    assert run.info.status == "FAILED"
+    assert "model" not in {artifact.path for artifact in logger.experiment.list_artifacts(logger.run_id)}
     assert callback._model_parameter_resolver.input_example is None

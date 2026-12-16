@@ -7,6 +7,7 @@ from lightning.fabric.utilities.rank_zero import rank_zero_info, rank_zero_warn
 import lightning.pytorch as pl
 from lightning.pytorch.loggers import MLFlowLogger
 from mlflow import MlflowClient, MlflowException
+from mlflow.entities.logged_model_output import LoggedModelOutput
 from mlflow.models import Model
 from mlflow.types import Schema, TensorSpec
 from torch import Tensor, inference_mode
@@ -53,6 +54,60 @@ class ModelSaver:
             outputs=outputs,
         )
 
+    @staticmethod
+    def _register_model(client: MlflowClient, name: str, run_id: str, model_id: str) -> None:
+        """Create a registry entry and version for a logged model."""
+        try:
+            client.get_registered_model(name)
+        except MlflowException as exc:
+            if exc.error_code != "RESOURCE_DOES_NOT_EXIST":
+                raise
+            client.create_registered_model(name)
+
+        client.create_model_version(
+            name=name,
+            source=f"models:/{model_id}",
+            run_id=run_id,
+            model_id=model_id,
+        )
+
+    @classmethod
+    def _log_logged_model(
+        cls,
+        logger: MLFlowLogger,
+        client: MlflowClient,
+        run_id: str,
+        local_path: Path,
+        step: int,
+        registered_model_name: str | None,
+    ) -> str | None:
+        """Associate saved artifacts with MLflow 3 logged-model metadata."""
+        create_logged_model = getattr(client, "create_logged_model", None)
+        if create_logged_model is None:
+            rank_zero_warn(f"Logging model metadata to the tracking server {logger._tracking_uri} has failed")
+            return None
+
+        try:
+            experiment_id = client.get_run(run_id).info.experiment_id
+            logged_model = create_logged_model(
+                experiment_id=experiment_id,
+                name="model",
+                source_run_id=run_id,
+            )
+            model_id = logged_model.model_id
+            client.log_model_artifacts(model_id=model_id, local_dir=str(local_path))
+            client.log_outputs(run_id=run_id, models=[LoggedModelOutput(model_id=model_id, step=step)])
+            client.finalize_logged_model(model_id=model_id, status="READY")
+            if registered_model_name is not None:
+                cls._register_model(client, registered_model_name, run_id, model_id)
+        except MlflowException:
+            rank_zero_warn(f"Logging model metadata to the tracking server {logger._tracking_uri} has failed")
+            if registered_model_name is not None:
+                raise
+            return None
+        else:
+            return model_id
+
     def save(
         self,
         logger: MLFlowLogger,
@@ -60,7 +115,9 @@ class ModelSaver:
         pl_module: "pl.LightningModule",
         serialization_format: Literal["pickle", "pt2"],
         log_model_signatures: bool = True,
-    ) -> None:
+        registered_model_name: str | None = None,
+        step: int = 0,
+    ) -> str | None:
         """Serialize, upload, and register a Lightning model with MLflow.
 
         Args:
@@ -69,9 +126,14 @@ class ModelSaver:
             pl_module: Lightning module to serialize.
             serialization_format: Requested MLflow PyTorch serialization format.
             log_model_signatures: Whether to infer and log model input and output schemas.
+            registered_model_name: Optional registry name for the exported model.
+            step: Training step associated with the logged model.
+
+        Returns:
+            Logged model ID when MLflow model metadata was recorded, otherwise None.
         """
         if logger.run_id is None:
-            return
+            return None
         if serialization_format == "pt2" and not log_model_signatures:
             raise ValueError("PT2 serialization requires model signatures.")
 
@@ -174,11 +236,11 @@ class ModelSaver:
                 local_dir=str(local_path),
                 artifact_path=artifact_path,
             )
-            record_logged_model = getattr(client, "_record_logged_model", None)
-            if record_logged_model is None:
-                rank_zero_warn(f"Logging model metadata to the tracking server {logger._tracking_uri} has failed")
-                return
-            try:
-                record_logged_model(run_id=run_id, mlflow_model=mlflow_model)
-            except MlflowException:
-                rank_zero_warn(f"Logging model metadata to the tracking server {logger._tracking_uri} has failed")
+            return self._log_logged_model(
+                logger=logger,
+                client=client,
+                run_id=run_id,
+                local_path=local_path,
+                step=step,
+                registered_model_name=registered_model_name,
+            )

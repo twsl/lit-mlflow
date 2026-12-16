@@ -27,6 +27,7 @@ def test_callback_instantiation(verbose: bool, patch_device_monitor: bool) -> No
     assert callback.log_dataset
     assert callback.log_model
     assert callback.log_model_signatures
+    assert callback.registered_model_name is None
     assert callback.client is None
     assert callback._model_saver.parameter_resolver is callback._model_parameter_resolver
 
@@ -91,6 +92,22 @@ def test_early_stopping_metrics_use_final_step(mocker: MockerFixture) -> None:
     )
 
 
+def test_early_stopping_metrics_associate_logged_model(mocker: MockerFixture) -> None:
+    callback = MlFlowAutoCallback()
+    client = mocker.Mock()
+    callback.logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-123", experiment=client))
+    early_stopping = SimpleNamespace(stopped_epoch=5, patience=2, best_score=torch.tensor(0.25), wait_count=3)
+
+    callback._log_early_stop_metrics(early_stopping, step=11, model_id="model-123")  # ty: ignore[invalid-argument-type]
+
+    assert client.log_metric.call_args_list == [
+        call(run_id="run-123", key="stopped_epoch", value=5, step=11, model_id="model-123"),
+        call(run_id="run-123", key="restored_epoch", value=3, step=11, model_id="model-123"),
+        call(run_id="run-123", key="best_score", value=0.25, step=11, model_id="model-123"),
+        call(run_id="run-123", key="wait_count", value=3, step=11, model_id="model-123"),
+    ]
+
+
 def test_setup_disables_only_pytorch_autologging(mocker: MockerFixture) -> None:
     callback = MlFlowAutoCallback(patch_device_monitor=False)
     logger = cast(MLFlowLogger, SimpleNamespace(run_id=None, experiment=mocker.Mock()))
@@ -104,6 +121,54 @@ def test_setup_disables_only_pytorch_autologging(mocker: MockerFixture) -> None:
 
     disable_all.assert_not_called()
     disable_pytorch.assert_called_once_with(disable=True)
+
+
+def test_setup_rejects_mlflow_autolog_callback(mocker: MockerFixture) -> None:
+    autolog_callback_type = type(
+        "MlflowAutologCallback",
+        (DeviceStatsMonitor,),
+        {"__module__": "mlflow.pytorch._lightning_autolog"},
+    )
+    callback = MlFlowAutoCallback(patch_device_monitor=False)
+    trainer = cast(
+        pl.Trainer,
+        SimpleNamespace(is_global_zero=True, loggers=[], callbacks=[autolog_callback_type()]),
+    )
+    disable_pytorch = mocker.patch.object(mlflow.pytorch, "autolog")
+    get_logger = mocker.patch.object(callback, "_get_logger")
+
+    with pytest.raises(RuntimeError, match="cannot be combined with mlflow.pytorch.autolog"):
+        callback.setup(trainer, mocker.Mock(spec=pl.LightningModule), stage=TrainerFn.FITTING)
+
+    disable_pytorch.assert_not_called()
+    get_logger.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("trainer_fn", "expected_calls"),
+    [
+        pytest.param(TrainerFn.FITTING, 0, id="fit-validation"),
+        pytest.param(TrainerFn.VALIDATING, 1, id="standalone-validation"),
+    ],
+)
+def test_validation_mode_tag_only_applies_to_standalone_validation(
+    trainer_fn: TrainerFn,
+    expected_calls: int,
+    mocker: MockerFixture,
+) -> None:
+    callback = MlFlowAutoCallback()
+    client = mocker.Mock()
+    callback.logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-123", experiment=client))
+    trainer = cast(
+        pl.Trainer,
+        SimpleNamespace(is_global_zero=True, state=SimpleNamespace(fn=trainer_fn)),
+    )
+
+    callback.on_validation_start(trainer, mocker.Mock(spec=pl.LightningModule))
+
+    assert client.set_tag.call_count == expected_calls
+    if expected_calls:
+        client.set_tag.assert_called_once_with(run_id="run-123", key="Mode", value="validating")
 
 
 def test_log_model_false_skips_capture_and_save(mocker: MockerFixture) -> None:

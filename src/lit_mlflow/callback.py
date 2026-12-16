@@ -11,15 +11,16 @@ from lightning.pytorch.callbacks import Callback, DeviceStatsMonitor, EarlyStopp
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import Logger, MLFlowLogger
 from lightning.pytorch.loggers.mlflow import _get_resolve_tags
+from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.model_summary.model_summary import ModelSummary
 from lightning.pytorch.utilities.types import STEP_OUTPUT
 import mlflow
 from mlflow import MlflowClient
+from mlflow.entities import RunStatus
 from mlflow.entities.dataset import Dataset
 from mlflow.entities.dataset_input import DatasetInput
 from mlflow.entities.input_tag import InputTag
 from mlflow.entities.run import Run
-from mlflow.entities.run_status import RunStatus
 import mlflow.pytorch
 from torch import Tensor
 from torch.optim import Optimizer
@@ -38,6 +39,7 @@ class MlFlowAutoCallback(Callback):
         log_dataset: bool = True,
         log_model: bool = True,
         log_model_signatures: bool = True,
+        registered_model_name: str | None = None,
     ) -> None:
         """Initialize callback state and supported MLflow logger types.
 
@@ -47,8 +49,10 @@ class MlFlowAutoCallback(Callback):
             serialization_format: MLflow model serialization format.
             input_example_fn: Select the model's positional tensor inputs from a training batch.
             log_dataset: Whether to log training dataset metadata during fitting.
-            log_model: Whether to serialize and upload the trained model.
+            log_model: Whether to serialize and upload the final in-memory model. Lightning checkpoint artifacts are
+                controlled by ``MLFlowLogger(log_model=...)``.
             log_model_signatures: Whether to infer and log a model signature from captured tensors.
+            registered_model_name: Optional registry name for the exported model.
         """
         if serialization_format not in ("pickle", "pt2"):
             raise ValueError("serialization_format must be 'pickle' or 'pt2'.")
@@ -63,6 +67,7 @@ class MlFlowAutoCallback(Callback):
         self.log_dataset = log_dataset
         self.log_model = log_model
         self.log_model_signatures = log_model_signatures
+        self.registered_model_name = registered_model_name
         self._model_parameter_resolver = ModelParameterResolver(input_example_fn)
         self._model_saver = ModelSaver(self._model_parameter_resolver)
 
@@ -111,6 +116,14 @@ class MlFlowAutoCallback(Callback):
             True when no supported logger is selected or the trainer is not rank zero.
         """
         return self.logger is None or not trainer.is_global_zero
+
+    @staticmethod
+    def _has_mlflow_autolog_callback(trainer: "pl.Trainer") -> bool:
+        """Check whether MLflow has already injected PyTorch autolog callbacks."""
+        return any(
+            callback.__class__.__module__ == "mlflow.pytorch._lightning_autolog"
+            for callback in getattr(trainer, "callbacks", ())
+        )
 
     def _get_optimizer(self, optimizer: LightningOptimizer | Optimizer) -> Optimizer:
         """Unwrap a Lightning optimizer, leaving ordinary optimizers unchanged.
@@ -198,14 +211,17 @@ class MlFlowAutoCallback(Callback):
         if self.logger is None:
             return None
 
-        params = {
-            p: getattr(early_stop_callback, p)
-            for p in ["monitor", "mode", "patience", "min_delta", "stopped_epoch"]
-            if hasattr(early_stop_callback, p)
-        }
+        param_keys = ["monitor", "min_delta", "patience", "mode", "stopping_threshold", "stopping_threshold"]
+
+        params = {p: getattr(early_stop_callback, p) for p in param_keys if hasattr(early_stop_callback, p)}
         self.logger.log_hyperparams(params)
 
-    def _log_early_stop_metrics(self, early_stop_callback: EarlyStopping, step: int | None = None) -> None:
+    def _log_early_stop_metrics(
+        self,
+        early_stop_callback: EarlyStopping,
+        step: int | None = None,
+        model_id: str | None = None,
+    ) -> None:
         """Log early stopping results when training stopped early.
 
         The restored epoch metric is calculated from the stopped epoch and patience;
@@ -214,6 +230,7 @@ class MlFlowAutoCallback(Callback):
         Args:
             early_stop_callback: Callback providing the stopped epoch and metrics.
             step: Final training step associated with the metrics.
+            model_id: Optional logged model to associate with the result metrics.
         """
         if self.logger is None:
             return None
@@ -222,16 +239,23 @@ class MlFlowAutoCallback(Callback):
             return None
 
         metrics: dict[str, float] = {
+            "wait_count": float(early_stop_callback.wait_count),
             "stopped_epoch": early_stop_callback.stopped_epoch,
+            "best_score": float(early_stop_callback.best_score),
             "restored_epoch": early_stop_callback.stopped_epoch - max(1, early_stop_callback.patience),
+            "stopping_reason": float(early_stop_callback.stopping_reason.value),
         }
 
-        if hasattr(early_stop_callback, "best_score"):
-            metrics["best_score"] = float(early_stop_callback.best_score)
-
-        if hasattr(early_stop_callback, "wait_count"):
-            metrics["wait_count"] = early_stop_callback.wait_count
-
+        if model_id is not None and self.client is not None and self.logger.run_id is not None:
+            for key, value in metrics.items():
+                self.client.log_metric(
+                    run_id=self.logger.run_id,
+                    key=key,
+                    value=value,
+                    step=step,
+                    model_id=model_id,
+                )
+            return
         self.logger.log_metrics(metrics, step=step)
 
     def _resolve_early_stopping_callback(self, trainer: "pl.Trainer") -> EarlyStopping | None:
@@ -384,15 +408,21 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def setup(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", stage: str) -> None:
-        """Disable MLflow PyTorch autologging, configure logging, and mark the run as running.
+        """Disable MLflow PyTorch autologging and configure callback logging.
 
-        Setup optionally patches device statistics monitors.
+        MLflow autolog and this callback cannot share logging ownership. Run lifecycle and checkpoint artifacts remain
+        owned by ``MLFlowLogger``. Setup optionally patches device statistics monitors.
 
         Args:
             trainer: Trainer providing loggers and callbacks.
             pl_module: Model passed to the callback hook; unused.
             stage: Lightning stage invoking setup; unused.
         """
+        if self._has_mlflow_autolog_callback(trainer):
+            raise RuntimeError(
+                "MlFlowAutoCallback cannot be combined with mlflow.pytorch.autolog(); "
+                "disable MLflow PyTorch autologging before Trainer.fit()."
+            )
         if not self.autologging_disabled:
             rank_zero_info("Starting MLflow logging!")
             rank_zero_info("MLflow PyTorch auto logging disabled!")
@@ -711,41 +741,48 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def on_train_end(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        """Log early stopping results, the model summary, and the serialized model.
+        """Log early stopping results, the summary, and an optional final in-memory model.
+
+        Lightning checkpoint artifacts remain owned by ``MLFlowLogger``.
 
         Args:
             trainer: Trainer providing callbacks and the global rank.
-            pl_module: Model to summarize and serialize.
+            pl_module: Model to summarize and optionally serialize.
         """
         if self._prevent_entry(trainer):
             return None
 
         callback = self._resolve_early_stopping_callback(trainer)
-        if callback:
-            self._log_early_stop_metrics(callback, step=trainer.global_step)
 
         self._log_model_summary(trainer, pl_module)
 
         try:
+            model_id = None
             if self.log_model and self.logger and self.logger.run_id and self.client:
-                self._model_saver.save(
+                model_id = self._model_saver.save(
                     logger=self.logger,
                     client=self.client,
                     pl_module=pl_module,
                     serialization_format=self.serialization_format,
                     log_model_signatures=self.log_model_signatures,
+                    registered_model_name=self.registered_model_name,
+                    step=trainer.global_step,
                 )
         finally:
+            if callback:
+                self._log_early_stop_metrics(callback, step=trainer.global_step, model_id=model_id)
             self._model_parameter_resolver.input_example = None
 
     @rank_zero_only
     def on_validation_start(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule") -> None:
-        """Set the run's mode tag to validating when a logger is available.
+        """Set the mode tag for standalone validation without changing a fit run's mode.
 
         Args:
-            trainer: Trainer invoking the hook; unused.
+            trainer: Trainer invoking the hook; provides the active trainer function.
             pl_module: Model being validated; unused.
         """
+        if trainer.state.fn != TrainerFn.VALIDATING or self._prevent_entry(trainer):
+            return
         if self.logger and self.logger.run_id and self.client:
             run_id = str(self.logger.run_id)
 
@@ -800,10 +837,10 @@ class MlFlowAutoCallback(Callback):
 
     @rank_zero_only
     def on_exception(self, trainer: "pl.Trainer", pl_module: "pl.LightningModule", exception: BaseException) -> None:
-        """Mark the MLflow run as failed when trainer execution raises an exception.
+        """Clear captured input state and leave run finalization to the logger.
 
         Args:
-            trainer: Trainer whose global rank is checked.
+            trainer: Trainer invoking the callback; unused.
             pl_module: Model passed to the callback; unused.
             exception: Exception that interrupted execution; unused.
         """
