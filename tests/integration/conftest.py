@@ -30,6 +30,25 @@ class FakeModel(pl.LightningModule):
         return torch.optim.SGD(self.parameters(), lr=0.1)
 
 
+class ValidationMetricsModel(FakeModel):
+    def training_step(self, batch: tuple[Tensor, Tensor], batch_idx: int) -> Tensor:
+        loss = super().training_step(batch, batch_idx)
+        self.log("train_step_loss", loss, on_step=True, on_epoch=False)
+        self.log("unlogged_loss", loss, on_step=True, logger=False)
+        return loss
+
+    def validation_step(self, batch: tuple[Tensor, Tensor], batch_idx: int) -> Tensor:
+        inputs, targets = batch
+        loss = nn.functional.mse_loss(self(inputs), targets)
+        self.log("val_loss", loss, on_step=False, on_epoch=True)
+        return loss
+
+
+class EarlyStoppingModel(FakeModel):
+    def validation_step(self, batch: tuple[Tensor, Tensor], batch_idx: int) -> None:
+        self.log("val_loss", torch.tensor(1.0, device=self.device), on_step=False, on_epoch=True)
+
+
 class MultiInputModel(pl.LightningModule):
     def __init__(self) -> None:
         super().__init__()
@@ -74,6 +93,16 @@ def allow_mlflow_file_store(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def fake_model() -> FakeModel:
     return FakeModel()
+
+
+@pytest.fixture
+def validation_metrics_model() -> ValidationMetricsModel:
+    return ValidationMetricsModel()
+
+
+@pytest.fixture
+def early_stopping_model() -> EarlyStoppingModel:
+    return EarlyStoppingModel()
 
 
 @pytest.fixture

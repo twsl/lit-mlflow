@@ -59,8 +59,12 @@ trainer = pl.Trainer(
 )
 ```
 
-`MLFlowLogger` owns metrics, terminal run status, and Lightning checkpoint artifacts. Configure metric frequency with
-`Trainer(log_every_n_steps=...)` and `self.log(...)`. Callback `log_model` controls only the final serialized model.
+Do not combine the callback with `mlflow.pytorch.autolog()`. Both integrations manage Lightning callbacks and model
+export, so pre-enabled MLflow PyTorch autologging is rejected during setup.
+
+`MLFlowLogger` owns metrics, terminal run status, and Lightning checkpoint artifacts.
+Configure metric frequency with `Trainer(log_every_n_steps=...)` and `self.log(...)`.
+Callback `log_model` controls only the final in-memory model serialized as an MLflow model.
 
 Models are saved with pickle by default. To disable model serialization or signature inference:
 
@@ -68,6 +72,15 @@ Models are saved with pickle by default. To disable model serialization or signa
 callback = MlFlowAutoCallback(log_model=False)
 callback = MlFlowAutoCallback(log_model_signatures=False)
 ```
+
+Set `registered_model_name` to create an MLflow 3 logged model and register a model version from the completed run:
+
+```python
+callback = MlFlowAutoCallback(registered_model_name="forecasting-model")
+```
+
+The registry version links to the same `MLFlowLogger` run and preserves the exported signature, format, and input
+example. Early-stopping result metrics are associated with the exported logged model when model logging succeeds.
 
 Dataset metadata logging is enabled by default and can be disabled with `log_dataset=False`. It is best-effort and does
 not interrupt training when a custom loader does not expose a conventional `.dataset`.
@@ -111,7 +124,23 @@ logger = MLFlowLogger(
 ```
 
 `log_model=True` uploads selected checkpoints according to Lightning's `ModelCheckpoint` configuration, while
-`log_model="all"` uploads every saved checkpoint.
+`log_model="all"` uploads every saved checkpoint. The callback does not add a second checkpoint mechanism.
+
+The logger and callback flags are independent. Both artifact types can be enabled together:
+
+```python
+logger = MLFlowLogger(
+    experiment_name="lit-mlflow",
+    tracking_uri="http://127.0.0.1:5000",
+    log_model=True,  # Lightning checkpoint artifacts
+)
+callback = MlFlowAutoCallback(
+    log_model=True,  # Final in-memory MLflow model
+)
+```
+
+Here `MLFlowLogger` produces `.ckpt` artifacts through its standard `ModelCheckpoint` integration, while the callback
+exports the final in-memory module under the `model` artifact path.
 
 ## Docs
 
