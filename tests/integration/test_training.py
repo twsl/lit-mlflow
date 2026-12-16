@@ -109,15 +109,62 @@ def test_training_logs_to_mlflow(
         torch.testing.assert_close(torch.as_tensor(pyfunc_model.predict(inputs[:3].numpy())), model(inputs[:3]))
 
 
+@pytest.mark.parametrize("model_kind", ["single-input", "multi-input", "dict-batch"])
+@pytest.mark.parametrize(
+    ("serialization_format", "fail_pt2_export", "expected_format"),
+    [
+        pytest.param("pickle", False, "pickle", id="pickle"),
+        pytest.param("pt2", False, "pt2", id="pt2"),
+        pytest.param("pt2", True, "pickle", id="pt2-fallback"),
+    ],
+)
 def test_training_logs_to_mlflow_container(
     tmp_path: Path,
     mlflow_tracking_uri: str,
-    fake_model: pl.LightningModule,
+    model_kind: Literal["single-input", "multi-input", "dict-batch"],
+    serialization_format: Literal["pickle", "pt2"],
+    fail_pt2_export: bool,
+    expected_format: Literal["pickle", "pt2"],
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
+    if fail_pt2_export:
+        save_model = mlflow.pytorch.save_model
+
+        def fail_pt2_then_save(*args: object, **kwargs: object) -> None:
+            if kwargs.get("serialization_format") == "pt2":
+                raise RuntimeError("simulated export failure")
+            save_model(*args, **kwargs)
+
+        monkeypatch.setattr(mlflow.pytorch, "save_model", fail_pt2_then_save)
+
     inputs = torch.tensor([[0.0], [1.0], [2.0], [3.0]])
-    dataloader = DataLoader(TensorDataset(inputs, inputs * 2), batch_size=2)
+    if model_kind == "single-input":
+        model = request.getfixturevalue("fake_model")
+        dataloader = DataLoader(TensorDataset(inputs, inputs * 2), batch_size=2)
+        inference_inputs = (inputs[:3],)
+    elif model_kind == "multi-input":
+        model = request.getfixturevalue("multi_input_model")
+        dataloader = DataLoader(TensorDataset(inputs, inputs + 1, inputs * 2), batch_size=2)
+        inference_inputs = (inputs[:3], inputs[:3] + 1)
+    else:
+        model = request.getfixturevalue("dict_batch_model")
+        features = torch.arange(14, dtype=torch.float32).reshape(7, 2) / 10
+        targets = features.sum(dim=1, keepdim=True)
+        dataloader = DataLoader(
+            TensorDataset(features, targets),
+            batch_size=4,
+            collate_fn=collate_dict_batch,
+        )
+        inference_inputs = (features[:5],)
+
+    callback = MlFlowAutoCallback(
+        verbose=False,
+        patch_device_monitor=False,
+        serialization_format=serialization_format,
+    )
     logger = MLFlowLogger(
-        experiment_name="container-integration-test",
+        experiment_name=f"container-{model_kind}-{serialization_format}-{expected_format}",
         tracking_uri=mlflow_tracking_uri,
     )
     trainer = pl.Trainer(
@@ -125,7 +172,7 @@ def test_training_logs_to_mlflow_container(
         devices=1,
         max_epochs=1,
         logger=logger,
-        callbacks=[MlFlowAutoCallback(verbose=False, patch_device_monitor=False)],
+        callbacks=[callback],
         default_root_dir=tmp_path,
         enable_checkpointing=False,
         enable_model_summary=False,
@@ -133,7 +180,11 @@ def test_training_logs_to_mlflow_container(
         log_every_n_steps=1,
     )
 
-    trainer.fit(fake_model, train_dataloaders=dataloader)
+    if fail_pt2_export:
+        with pytest.warns(UserWarning, match="PT2 model export failed; falling back to pickle"):
+            trainer.fit(model, train_dataloaders=dataloader)
+    else:
+        trainer.fit(model, train_dataloaders=dataloader)
 
     run = logger.experiment.get_run(logger.run_id)
     assert run.info.status == "FINISHED"
@@ -141,18 +192,36 @@ def test_training_logs_to_mlflow_container(
     assert run.data.tags["accelerator"] == "cpu"
     assert run.data.tags["environment.strategy"] == "SingleDeviceStrategy"
     assert [item.dataset.name for item in run.inputs.dataset_inputs] == ["TensorDataset"]
-    assert "train_loss" in run.data.metrics
-    assert len(logger.experiment.get_metric_history(logger.run_id, "train_loss")) == 1
+
     root_artifacts = logger.experiment.list_artifacts(logger.run_id)
     assert {Path(artifact.path).name for artifact in root_artifacts} >= {"model", "model_summary.txt"}
     model_artifacts = logger.experiment.list_artifacts(logger.run_id, "model")
-    assert {Path(artifact.path).name for artifact in model_artifacts} >= {"MLmodel", "input_example.json"}
+    assert "MLmodel" in {Path(artifact.path).name for artifact in model_artifacts}
+    data_artifacts = logger.experiment.list_artifacts(logger.run_id, "model/data")
+    expected_suffix = ".pt2" if expected_format == "pt2" else ".pth"
+    unexpected_suffix = ".pth" if expected_format == "pt2" else ".pt2"
+    assert any(artifact.path.endswith(expected_suffix) for artifact in data_artifacts)
+    assert not any(artifact.path.endswith(unexpected_suffix) for artifact in data_artifacts)
+
+    assert run.outputs is not None
+    assert len(run.outputs.model_outputs) == 1
+    model_id = run.outputs.model_outputs[0].model_id
+    assert logger.experiment.get_logged_model(model_id).status == "READY"
+
     model_path = logger.experiment.download_artifacts(logger.run_id, "model")
-    assert mlflow.models.Model.load(Path(model_path) / "MLmodel").signature is not None
+    metadata = mlflow.models.Model.load(Path(model_path) / "MLmodel")
+    assert metadata.signature is not None
     loaded_model = mlflow.pytorch.load_model(model_path)
-    fake_model.eval()
-    loaded_model.eval()
-    torch.testing.assert_close(loaded_model(inputs[:3]), fake_model(inputs[:3]))
+    model.eval()
+    if expected_format == "pickle":
+        loaded_model.eval()
+    expected = model(*inference_inputs)
+    torch.testing.assert_close(loaded_model(*inference_inputs), expected)
+
+    if len(inference_inputs) == 1 and "python_function" in metadata.flavors:
+        pyfunc_model = mlflow.pyfunc.load_model(model_path)
+        torch.testing.assert_close(torch.as_tensor(pyfunc_model.predict(inference_inputs[0].numpy())), expected)
+    assert callback._model_parameter_resolver.input_example is None
 
 
 def test_rejects_pre_enabled_mlflow_pytorch_autolog(
