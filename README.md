@@ -23,6 +23,7 @@ An [MLflow](https://mlflow.org) callback for the [Lightning Mlflow Logger](https
 ## Features
 
 - Logs Lightning training metadata, datasets, metrics, models, and artifacts to MLflow
+- Logs rank-zero environment tags for accelerator, distributed state, strategy, node count, devices per node, and world size
 - Supports pickle and MLflow PT2 model serialization
 - Works with the standard Lightning `MLFlowLogger`
 
@@ -58,14 +59,27 @@ trainer = pl.Trainer(
 )
 ```
 
-Models are saved with pickle by default. To export a model in MLflow's pickle-free `pt2` format:
+`MLFlowLogger` owns metrics, terminal run status, and Lightning checkpoint artifacts. Configure metric frequency with
+`Trainer(log_every_n_steps=...)` and `self.log(...)`. Callback `log_model` controls only the final serialized model.
+
+Models are saved with pickle by default. To disable model serialization or signature inference:
+
+```python
+callback = MlFlowAutoCallback(log_model=False)
+callback = MlFlowAutoCallback(log_model_signatures=False)
+```
+
+Dataset metadata logging is enabled by default and can be disabled with `log_dataset=False`. It is best-effort and does
+not interrupt training when a custom loader does not expose a conventional `.dataset`.
+
+To export a model in MLflow's pickle-free `pt2` format:
 
 ```python
 callback = MlFlowAutoCallback(serialization_format="pt2")
 ```
 
-The callback captures the first training batch's first element as the model input (or the batch itself if it is a
-tensor). For other batch layouts or multiple positional inputs, select the inputs explicitly:
+The callback resolves positional model inputs from the training batch using the `forward` signature, or from
+`LightningModule.example_input_array`. For custom batch layouts or multiple positional inputs, select inputs explicitly:
 
 ```python
 callback = MlFlowAutoCallback(
@@ -74,17 +88,45 @@ callback = MlFlowAutoCallback(
 )
 ```
 
-Inputs must be tensors, and the model's `forward` method must support `torch.export`. MLflow's `pt2` format is distinct
-from TorchScript; export failures are not silently converted to pickle. PT2 export requires PyTorch 2.4 or newer and
-uses the captured shapes, with a dynamic batch dimension where supported.
+Captured tensors are detached, copied to CPU, and used to infer MLflow input/output signatures for both pickle and PT2.
+PT2 requires `log_model_signatures=True` and `forward` must support `torch.export`. PT2 requires PyTorch 2.4 or newer and
+uses captured shapes with a dynamic batch dimension where supported. Failed PT2 export emits a warning, falls back to
+pickle, and preserves a valid signature/input example when available.
 
-For a single CPU input, MLflow includes the captured input example in the model artifacts. Multiple inputs and non-CPU
-inputs are used for export but do not produce an input example artifact or an MLflow PyFunc flavor.
+For a single CPU input, MLflow stores an input example artifact. Multiple inputs and non-CPU inputs are still used for
+export but may not produce an MLflow PyFunc flavor.
+
+Each run records accelerator, device-count, and distributed-environment tags from global rank zero.
+
+### Checkpoints
+
+Configure checkpoint artifacts on the standard logger; callback does not add a second checkpoint mechanism:
+
+```python
+logger = MLFlowLogger(
+    experiment_name="lit-mlflow",
+    tracking_uri="http://127.0.0.1:5000",
+    log_model=True,
+)
+```
+
+`log_model=True` uploads selected checkpoints according to Lightning's `ModelCheckpoint` configuration, while
+`log_model="all"` uploads every saved checkpoint.
 
 ## Docs
 
 ```bash
 uv run mkdocs build -f ./mkdocs.yml -d ./_build/
+```
+
+
+## Tests
+
+Docker must be running. The integration suite uses testcontainers to start an MLflow server and verify remote tracking and
+artifact storage.
+
+```bash
+uv run pytest -c pyproject.toml --benchmark-disable
 ```
 
 
