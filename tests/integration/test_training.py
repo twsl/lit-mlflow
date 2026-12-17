@@ -3,6 +3,7 @@ from typing import Literal
 
 import lightning.pytorch as pl
 from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
+from lightning.pytorch.callbacks.early_stopping import EarlyStoppingReason
 from lightning.pytorch.loggers import MLFlowLogger
 import mlflow.pytorch
 import pytest
@@ -336,7 +337,14 @@ def test_early_stopping_metrics_reference_exported_model(
     logged_model = logger.experiment.get_logged_model(model_id)
     assert logged_model.metrics is not None
     metrics_by_name = {metric.key: metric for metric in logged_model.metrics}
-    assert metrics_by_name.keys() >= {"stopped_epoch", "restored_epoch", "best_score", "wait_count"}
+    assert metrics_by_name.keys() >= {
+        "stopped_epoch",
+        "restored_epoch",
+        "best_score",
+        "wait_count",
+        "stopping_reason",
+    }
+    assert metrics_by_name["stopping_reason"].value == float(EarlyStoppingReason.PATIENCE_EXHAUSTED.value)
     assert all(metric.model_id == model_id for metric in metrics_by_name.values())
 
 
