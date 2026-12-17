@@ -84,7 +84,7 @@ inputs are used for export but do not produce an input example artifact or an ML
 ## Docs
 
 ```bash
-uv run mkdocs build -f ./mkdocs.yml -d ./_build/
+uv run mkdocs build -f ./mkdocs.yml -d ./_build/ --strict
 ```
 
 
