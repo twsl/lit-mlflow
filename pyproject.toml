@@ -55,7 +55,7 @@ dev = [
     "ipywidgets>=8.1.9",
     "ipython>=9.19.1",
     "jupytext>=1.19.8",
-    "nbconvert>=7.17.2",
+    "nbconvert>=7.18.0",
 ]
 test = [
     "pytest==9.0.3",
@@ -75,7 +75,7 @@ docs = [
     "mkdocs-git-authors-plugin>=1.1.0",
     "mkapi>=4.5.0",
     "markdown-callouts>=0.4.0",
-    "pymdown-extensions>=13.1.2",
+    "pymdown-extensions>=14.0",
     "pygments>=2.21.0",
     "mkdocs-jupyter>=0.27.0",
 ]

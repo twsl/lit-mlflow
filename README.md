@@ -142,23 +142,6 @@ callback = MlFlowAutoCallback(
 Here `MLFlowLogger` produces `.ckpt` artifacts through its standard `ModelCheckpoint` integration, while the callback
 exports the final in-memory module under the `model` artifact path.
 
-## Docs
-
-```bash
-uv run mkdocs build -f ./mkdocs.yml -d ./_build/
-```
-
-
-## Tests
-
-Docker must be running. The integration suite uses testcontainers to start an MLflow server and verify remote tracking and
-artifact storage.
-
-```bash
-uv run pytest -c pyproject.toml --benchmark-disable
-```
-
-
 ## Run the example
 
 ```bash
@@ -181,6 +164,20 @@ databricks bundle run example_cluster
 
 The cluster job defaults to Azure `Standard_D4ds_v5`. For AWS, set `cluster_node_type_id` in `databricks.yml` to `i3.xlarge`. Ensure the VM type is available in your cloud and region.
 
+## Tests
+
+Docker must be running. The integration suite uses testcontainers to start an MLflow server and verify remote tracking and
+artifact storage.
+
+```bash
+uv run pytest -c pyproject.toml --benchmark-disable
+```
+
+## Docs
+
+```bash
+uv run mkdocs build -f ./mkdocs.yml -d ./_build/ --strict
+```
 
 ## Update template
 
