@@ -7,7 +7,10 @@ copyright: Copyright &copy; 2024 twsl
 nav:
   - Home: index.md
   - API: $api/lit_mlflow.***
-  - Examples: notebooks/index.md
+  - Examples:
+      - Overview: notebooks/index.md
+      - Intro Notebook: notebooks/intro_notebook.ipynb
+      - The Boring Model: docs/notebooks/the-boring-model.ipynb
 
 theme:
   name: material
@@ -73,7 +76,9 @@ plugins:
   - search
   - mkdocs-jupyter
   - mkapi
-  - awesome-nav
+  - awesome-nav:
+      logs:
+        nav_override: info
   - tags
   - git-authors
   - git-revision-date-localized:
