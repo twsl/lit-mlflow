@@ -5,7 +5,8 @@ from unittest.mock import call
 
 import lightning.pytorch as pl
 from lightning.pytorch.accelerators import CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
-from lightning.pytorch.callbacks import DeviceStatsMonitor
+from lightning.pytorch.callbacks import DeviceStatsMonitor, EarlyStopping
+from lightning.pytorch.callbacks.early_stopping import EarlyStoppingReason
 from lightning.pytorch.loggers import MLFlowLogger
 from lightning.pytorch.trainer.states import TrainerFn
 import mlflow
@@ -65,7 +66,7 @@ def test_callback_does_not_relog_epoch_metrics(mocker: MockerFixture) -> None:
     callback.logger.log_metrics.assert_not_called()
 
 
-def test_callback_does_not_finalize_mlflow_run(mocker: MockerFixture) -> None:
+def test_callback_terminates_mlflow_run_on_exception(mocker: MockerFixture) -> None:
     callback = MlFlowAutoCallback()
     client = mocker.Mock()
     callback.logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-123", experiment=client))
@@ -76,18 +77,28 @@ def test_callback_does_not_finalize_mlflow_run(mocker: MockerFixture) -> None:
     callback.on_exception(trainer, model, RuntimeError("interrupted"))
 
     client.update_run.assert_not_called()
-    client.set_terminated.assert_not_called()
+    client.set_terminated.assert_called_once_with(run_id="run-123", status="FAILED")
 
 
 def test_early_stopping_metrics_use_final_step(mocker: MockerFixture) -> None:
     callback = MlFlowAutoCallback()
     callback.logger = mocker.Mock(spec=MLFlowLogger)
-    early_stopping = SimpleNamespace(stopped_epoch=5, patience=2, best_score=torch.tensor(0.25), wait_count=3)
+    early_stopping = EarlyStopping(monitor="val_loss", patience=2)
+    early_stopping.stopped_epoch = 5
+    early_stopping.best_score = torch.tensor(0.25)
+    early_stopping.wait_count = 3
+    early_stopping.stopping_reason = EarlyStoppingReason.PATIENCE_EXHAUSTED
 
-    callback._log_early_stop_metrics(early_stopping, step=11)  # ty: ignore[invalid-argument-type]
+    callback._log_early_stop_metrics(early_stopping, step=11)
 
     callback.logger.log_metrics.assert_called_once_with(
-        {"stopped_epoch": 5, "restored_epoch": 3, "best_score": 0.25, "wait_count": 3},
+        {
+            "stopped_epoch": 5,
+            "restored_epoch": 3,
+            "best_score": 0.25,
+            "wait_count": 3,
+            "stopping_reason": 3.0,
+        },
         step=11,
     )
 
@@ -96,16 +107,25 @@ def test_early_stopping_metrics_associate_logged_model(mocker: MockerFixture) ->
     callback = MlFlowAutoCallback()
     client = mocker.Mock()
     callback.logger = cast(MLFlowLogger, SimpleNamespace(run_id="run-123", experiment=client))
-    early_stopping = SimpleNamespace(stopped_epoch=5, patience=2, best_score=torch.tensor(0.25), wait_count=3)
+    early_stopping = EarlyStopping(monitor="val_loss", patience=2)
+    early_stopping.stopped_epoch = 5
+    early_stopping.best_score = torch.tensor(0.25)
+    early_stopping.wait_count = 3
+    early_stopping.stopping_reason = EarlyStoppingReason.PATIENCE_EXHAUSTED
 
-    callback._log_early_stop_metrics(early_stopping, step=11, model_id="model-123")  # ty: ignore[invalid-argument-type]
+    callback._log_early_stop_metrics(early_stopping, step=11, model_id="model-123")
 
-    assert client.log_metric.call_args_list == [
-        call(run_id="run-123", key="stopped_epoch", value=5, step=11, model_id="model-123"),
-        call(run_id="run-123", key="restored_epoch", value=3, step=11, model_id="model-123"),
-        call(run_id="run-123", key="best_score", value=0.25, step=11, model_id="model-123"),
-        call(run_id="run-123", key="wait_count", value=3, step=11, model_id="model-123"),
-    ]
+    client.log_metric.assert_has_calls(
+        [
+            call(run_id="run-123", key="stopped_epoch", value=5, step=11, model_id="model-123"),
+            call(run_id="run-123", key="restored_epoch", value=3, step=11, model_id="model-123"),
+            call(run_id="run-123", key="best_score", value=0.25, step=11, model_id="model-123"),
+            call(run_id="run-123", key="wait_count", value=3, step=11, model_id="model-123"),
+            call(run_id="run-123", key="stopping_reason", value=3.0, step=11, model_id="model-123"),
+        ],
+        any_order=True,
+    )
+    assert client.log_metric.call_count == 5
 
 
 def test_setup_disables_only_pytorch_autologging(mocker: MockerFixture) -> None:
