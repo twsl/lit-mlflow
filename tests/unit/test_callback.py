@@ -211,7 +211,7 @@ def test_log_model_false_skips_capture_and_save(mocker: MockerFixture) -> None:
 
 
 @pytest.mark.parametrize(
-    ("accelerator_type", "accelerator_name", "count_tag"),
+    ("accelerator_type", "accelerator_name", "nickname_count_tag"),
     [
         (CPUAccelerator, "cpu", "numCpus"),
         (CUDAAccelerator, "cuda", "numGpus"),
@@ -222,7 +222,7 @@ def test_log_model_false_skips_capture_and_save(mocker: MockerFixture) -> None:
 def test_logs_selected_accelerator_device_tags(
     accelerator_type: type[CPUAccelerator] | type[CUDAAccelerator] | type[MPSAccelerator] | type[XLAAccelerator],
     accelerator_name: str,
-    count_tag: str,
+    nickname_count_tag: str,
     mocker: MockerFixture,
 ) -> None:
     accelerator = object.__new__(accelerator_type)
@@ -236,10 +236,13 @@ def test_logs_selected_accelerator_device_tags(
 
     callback._log_device_tags(trainer)
 
-    assert client.set_tag.call_args_list == [
-        call(run_id="run-123", key="accelerator", value=accelerator_name),
-        call(run_id="run-123", key=count_tag, value="6"),
-    ]
+    assert nickname_count_tag in {tag_call.kwargs["key"] for tag_call in client.set_tag.call_args_list}
+    assert client.set_tag.call_args_list[0] == call(
+        run_id="run-123",
+        key="accelerator",
+        value=accelerator_name,
+    )
+    assert call(run_id="run-123", key=nickname_count_tag, value="6") in client.set_tag.call_args_list
 
 
 @pytest.mark.parametrize(

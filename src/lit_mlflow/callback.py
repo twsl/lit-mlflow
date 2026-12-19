@@ -4,9 +4,10 @@ from pathlib import Path
 import tempfile
 from typing import Any, Literal, cast
 
+from lightning import pytorch as pl
+from lightning.fabric.accelerators import Accelerator
 from lightning.fabric.utilities.rank_zero import rank_zero_info, rank_zero_only, rank_zero_warn
-import lightning.pytorch as pl
-from lightning.pytorch.accelerators import Accelerator, CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
+from lightning.pytorch.accelerators import CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
 from lightning.pytorch.callbacks import Callback, DeviceStatsMonitor, EarlyStopping
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import Logger, MLFlowLogger
@@ -15,19 +16,17 @@ from lightning.pytorch.trainer.states import TrainerFn
 from lightning.pytorch.utilities.model_summary.model_summary import ModelSummary
 from lightning.pytorch.utilities.types import STEP_OUTPUT
 import mlflow
-from mlflow import MlflowClient
+from mlflow import MlflowClient, get_run
 from mlflow.entities import RunStatus
 from mlflow.entities.dataset import Dataset
 from mlflow.entities.dataset_input import DatasetInput
 from mlflow.entities.input_tag import InputTag
 from mlflow.entities.run import Run
-import mlflow.pytorch
 from torch import Tensor
 from torch.optim import Optimizer
 
 from lit_mlflow.model_parameter_resolver import ModelParameterResolver
 from lit_mlflow.model_saver import ModelSaver
-from lit_mlflow.utils import ACCELERATOR_NICK_NAMES
 
 
 class MlFlowAutoCallback(Callback):
@@ -41,6 +40,8 @@ class MlFlowAutoCallback(Callback):
         log_model: bool = True,
         log_model_signatures: bool = True,
         registered_model_name: str | None = None,
+        *,
+        add_generic_accelerator_tags: bool = False,
     ) -> None:
         """Initialize callback state and supported MLflow logger types.
 
@@ -54,6 +55,7 @@ class MlFlowAutoCallback(Callback):
                 controlled by ``MLFlowLogger(log_model=...)``.
             log_model_signatures: Whether to infer and log a model signature from captured tensors.
             registered_model_name: Optional registry name for the exported model.
+            add_generic_accelerator_tags: Whether to add generic accelerator tags alongside the nickname tags.
         """
         if serialization_format not in ("pickle", "pt2"):
             raise ValueError("serialization_format must be 'pickle' or 'pt2'.")
@@ -69,6 +71,7 @@ class MlFlowAutoCallback(Callback):
         self.log_model = log_model
         self.log_model_signatures = log_model_signatures
         self.registered_model_name = registered_model_name
+        self.add_generic_accelerator_tags = add_generic_accelerator_tags
         self._model_parameter_resolver = ModelParameterResolver(input_example_fn)
         self._model_saver = ModelSaver(self._model_parameter_resolver)
 
@@ -161,22 +164,33 @@ class MlFlowAutoCallback(Callback):
         opt = self._get_optimizer(optimizer)
         return opt.defaults if hasattr(opt, "defaults") else {}
 
-    @staticmethod
-    def _supported_accelerators() -> list[type[Accelerator]]:
+    @classmethod
+    def _supported_accelerators(cls) -> list[type[Accelerator]]:
         return [CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator]
 
-    @staticmethod
+    @classmethod
+    def _supported_accelerator_nicknames(cls) -> dict[str, str]:
+        return {
+            CPUAccelerator.name(): "Cpu",
+            CUDAAccelerator.name(): "Gpu",
+            MPSAccelerator.name(): "MpsDevice",
+            XLAAccelerator.name(): "Tpu",
+        }
+
+    @classmethod
     def _get_accelerator_tags(
+        cls,
         accelerator: type[Accelerator],
         prefix: str = "num",
         suffix: str | None = None,
         nick_name_suffix: str | None = "s",
     ) -> tuple[str, str, str]:
+        nick_names = cls._supported_accelerator_nicknames()
         accelerator_name = accelerator.name()
         return (
             accelerator_name,
             f"{prefix}{accelerator_name.capitalize()}{suffix or ''}",
-            f"{prefix}{ACCELERATOR_NICK_NAMES[accelerator_name]}{nick_name_suffix or ''}{suffix or ''}",
+            f"{prefix}{nick_names[accelerator_name]}{nick_name_suffix or ''}{suffix or ''}",
         )
 
     def _log_device_tags(self, trainer: "pl.Trainer") -> None:
@@ -193,9 +207,10 @@ class MlFlowAutoCallback(Callback):
                 accelerator_name, generic_num_tag, num_tag = self._get_accelerator_tags(accelerator_type)
                 total_devices = int(trainer.num_devices) * int(trainer.num_nodes)
                 run_id_str = str(self.logger.run_id)
-                self.client.set_tag(run_id=run_id_str, key="accelerator", value=accelerator_type.name())
+                self.client.set_tag(run_id=run_id_str, key="accelerator", value=accelerator_name)
                 self.client.set_tag(run_id=run_id_str, key=num_tag, value=str(total_devices))
-                self.client.set_tag(run_id=run_id_str, key=generic_num_tag, value=str(total_devices))
+                if self.add_generic_accelerator_tags:
+                    self.client.set_tag(run_id=run_id_str, key=generic_num_tag, value=str(total_devices))
                 return
 
     def _log_environment_tags(self, trainer: "pl.Trainer") -> None:
@@ -306,7 +321,7 @@ class MlFlowAutoCallback(Callback):
     def _print_auto_logged_info(self) -> None:
         """Print the run ID, model artifacts, parameters, metrics, and non-MLflow tags."""
         if self.logger and self.logger.run_id and self.client:
-            run = mlflow.get_run(run_id=self.logger.run_id)
+            run = get_run(run_id=self.logger.run_id)
             if run:
                 artifacts = [f.path for f in self.client.list_artifacts(run.info.run_id, "model")]
                 tags = {k: v for k, v in run.data.tags.items() if not k.startswith("mlflow.")}
