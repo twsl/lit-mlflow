@@ -13,3 +13,11 @@ from lit_mlflow import sanitize_mlflow_metric_name
 )
 def test_sanitize_mlflow_metric_name(value: str, expected: str) -> None:
     assert sanitize_mlflow_metric_name(value) == expected
+
+
+def test_sanitize_mlflow_metric_name_without_whitespace_replacement() -> None:
+    assert sanitize_mlflow_metric_name("gpu   metrics", replace_whitespace=False) == "gpu   metrics"
+
+
+def test_sanitize_mlflow_metric_name_with_custom_replacement_chars() -> None:
+    assert sanitize_mlflow_metric_name("gpu   metrics", replacement_chars="-") == "gpu-metrics"
