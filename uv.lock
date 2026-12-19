@@ -1955,8 +1955,8 @@ dev = [
     { name = "jupytext", specifier = ">=1.19.8" },
     { name = "nbconvert", specifier = ">=7.18.0" },
     { name = "prek", specifier = ">=0.6.1" },
-    { name = "ruff", specifier = ">=0.17.7" },
-    { name = "ty", specifier = ">=1.4.0" },
+    { name = "ruff", specifier = ">=0.17.8" },
+    { name = "ty", specifier = ">=1.5.0" },
     { name = "vulture", specifier = ">=2.16" },
 ]
 docs = [
@@ -1967,7 +1967,7 @@ docs = [
     { name = "mkdocs-git-authors-plugin", specifier = ">=1.1.0" },
     { name = "mkdocs-git-revision-date-localized-plugin", specifier = ">=1.8.0" },
     { name = "mkdocs-jupyter", specifier = ">=0.27.0" },
-    { name = "mkdocs-material", specifier = ">=9.8.2" },
+    { name = "mkdocs-material", specifier = ">=9.8.3" },
     { name = "pygments", specifier = ">=2.21.0" },
     { name = "pymdown-extensions", specifier = ">=14.0" },
 ]
