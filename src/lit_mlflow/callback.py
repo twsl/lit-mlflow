@@ -6,7 +6,7 @@ from typing import Any, Literal, cast
 
 from lightning.fabric.utilities.rank_zero import rank_zero_info, rank_zero_only, rank_zero_warn
 import lightning.pytorch as pl
-from lightning.pytorch.accelerators import CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
+from lightning.pytorch.accelerators import Accelerator, CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator
 from lightning.pytorch.callbacks import Callback, DeviceStatsMonitor, EarlyStopping
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import Logger, MLFlowLogger
@@ -160,6 +160,12 @@ class MlFlowAutoCallback(Callback):
         opt = self._get_optimizer(optimizer)
         return opt.defaults if hasattr(opt, "defaults") else {}
 
+    @staticmethod
+    def _get_accelerator_tags() -> list[tuple[type[Accelerator], str]]:
+        accelerators = (CPUAccelerator, CUDAAccelerator, MPSAccelerator, XLAAccelerator)
+        accelerator_tags = [(acc, f"num{acc.name().capitalize()}") for acc in accelerators]
+        return accelerator_tags  # ty: ignore[invalid-explicit-return]
+
     def _log_device_tags(self, trainer: "pl.Trainer") -> None:
         """Log the selected accelerator and total device count as run tags.
 
@@ -169,16 +175,11 @@ class MlFlowAutoCallback(Callback):
         if self._prevent_entry(trainer) or not self.logger or not self.logger.run_id or self.client is None:
             return
 
-        accelerator_tags = (
-            (CPUAccelerator, "cpu", "numCpus"),
-            (CUDAAccelerator, "cuda", "numGpus"),
-            (MPSAccelerator, "mps", "numMpsDevices"),
-            (XLAAccelerator, "tpu", "numTpus"),
-        )
-        for accelerator_type, accelerator_name, count_tag in accelerator_tags:
+        accelerator_tags = self._get_accelerator_tags()
+        for accelerator_type, count_tag in accelerator_tags:
             if isinstance(trainer.accelerator, accelerator_type):
                 total_devices = int(trainer.num_devices) * int(trainer.num_nodes)
-                self.client.set_tag(run_id=str(self.logger.run_id), key="accelerator", value=accelerator_name)
+                self.client.set_tag(run_id=str(self.logger.run_id), key="accelerator", value=accelerator_type.name())
                 self.client.set_tag(run_id=str(self.logger.run_id), key=count_tag, value=str(total_devices))
                 return
 
